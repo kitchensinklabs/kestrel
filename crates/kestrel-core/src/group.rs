@@ -11,9 +11,10 @@ use crate::cbor::{validate_deterministic_cbor, CborReader, CborWriter};
 use crate::crypto::{
     aead_decrypt, aead_encrypt_in_place, derive_group_tag, hkdf_expand_32, CryptoError, KeyStore,
     NodeIdentity, APP_PORT_ADMIN, APP_PORT_GATEWAY_CONTROL, APP_PORT_GATEWAY_ENVELOPE,
-    APP_PORT_SENDER_KEY_DIST, BLE_FIRST_RELAY_MARK_TTL_SECS,
+    APP_PORT_SENDER_KEY_DIST, APP_PORT_SOS_GROUP_NOTICE, BLE_FIRST_RELAY_MARK_TTL_SECS,
 };
 use crate::noise::build_nonce;
+use crate::open::derive_open_src_id;
 use crate::wire::{
     immutable_header_slice, FrameHeader, FrameType, AEAD_TAG_LEN, HEADER_LEN, LORA_MAX_FRAME_LEN,
 };
@@ -157,7 +158,8 @@ fn check_group_allowed_port(mode: GroupMode, cbor_payload: &[u8]) -> Result<(), 
     if port == APP_PORT_ADMIN
         || port == APP_PORT_SENDER_KEY_DIST
         || port == APP_PORT_GATEWAY_CONTROL
-        || (mode == GroupMode::SymmetricGroup && port == APP_PORT_GATEWAY_ENVELOPE)
+        || (mode == GroupMode::SymmetricGroup
+            && (port == APP_PORT_GATEWAY_ENVELOPE || port == APP_PORT_SOS_GROUP_NOTICE))
     {
         return Err(CryptoError::DmOnlyPortForbiddenInGroup);
     }
@@ -167,6 +169,237 @@ fn check_group_allowed_port(mode: GroupMode, cbor_payload: &[u8]) -> Result<(), 
 /// Maximum encoded length of a `SenderKeyDist` (`app_port = 3`) Deterministic CBOR payload
 /// (accommodates optional key `5: epoch_root` for mid-chain reboot synchronization, `KC-05`).
 pub const MAX_SENDER_KEY_DIST_CBOR_LEN: usize = 140;
+
+/// Maximum encoded length of a `SosGroupNotice` (`app_port = 8`) Deterministic CBOR payload.
+pub const MAX_SOS_GROUP_NOTICE_CBOR_LEN: usize = 112;
+
+/// Default incident-bound group-notice hold expiry (`6 h` = `21_600 s`, renewed by heartbeats).
+pub const DEFAULT_SOS_GROUP_NOTICE_EXPIRY_SECS: u32 = 21_600;
+
+/// Maximum permitted `expiry_secs` accepted on receive (`24 h`, prevents unbounded hold pinning).
+pub const MAX_SOS_GROUP_NOTICE_EXPIRY_SECS: u32 = 86_400;
+
+/// Kind of R-07 Mode A group SOS control frame (`app_port = 8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SosGroupNoticeKind {
+    /// Initial departure notice sent on home before retuning to rendezvous (`M13`).
+    Notice = 0,
+    /// Periodic "still in SOS" heartbeat renewing expiry & GNSS fix (`3 min`, `15 min`, `30 min`).
+    Heartbeat = 1,
+    /// Signed all-clear stand-down on deliberate cancel (`§3.4`, `§4` needs 2 & 3).
+    StandDown = 2,
+}
+
+impl SosGroupNoticeKind {
+    const fn from_u64(v: u64) -> Option<Self> {
+        match v {
+            0 => Some(Self::Notice),
+            1 => Some(Self::Heartbeat),
+            2 => Some(Self::StandDown),
+            _ => None,
+        }
+    }
+}
+
+/// R-07 v2.1–v2.3 Mode A group-only SOS notice / heartbeat / stand-down payload (`app_port = 8`).
+///
+/// Carried strictly inside an Ed25519-signed Mode A `GROUP_DATA` frame (`check_group_allowed_port`
+/// rejects `app_port = 8` in Mode B `SymmetricGroup` — M2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SosGroupNotice {
+    /// Notice, Heartbeat, or StandDown.
+    pub kind: SosGroupNoticeKind,
+    /// Victim's active/closed 64-bit SOS `incident_id` (M3 / §4 need 3).
+    pub incident_id: [u8; 8],
+    /// Victim's 32-byte open Ed25519 public key (`open_pub`, M3 binding).
+    pub open_pub: [u8; 32],
+    /// Monotonic per-incident notice/heartbeat/stand-down sequence number.
+    pub seq: u16,
+    /// Elapsed seconds since SOS activation at send time.
+    pub secs_since_activation: u32,
+    /// Incident-bound hold expiry in seconds (default `21_600` = 6 h; `1..=86_400`).
+    pub expiry_secs: u32,
+    /// `true` iff sender's home preset differs from its rendezvous preset (e.g. `EU868_G1`),
+    /// telling group members whether off-home R4 listen and §5.5 heartbeat-hold apply (`v2.3 §1`).
+    pub off_home: bool,
+    /// Optional last known WGS84 position `(lat_e7, lon_e7)` matching the DISTRESS fix.
+    pub position: Option<(i32, i32)>,
+}
+
+impl SosGroupNotice {
+    /// Derive the victim's 64-bit self-certifying `open_src_id` from `self.open_pub`.
+    pub fn open_src_id(&self) -> Result<[u8; 8], CryptoError> {
+        derive_open_src_id(&self.open_pub)
+    }
+
+    /// Encode as a strict Deterministic CBOR map (`app_port = 8`).
+    pub fn encode_cbor(&self, out: &mut [u8]) -> Result<usize, CryptoError> {
+        if self.incident_id == [0u8; 8]
+            || self.expiry_secs == 0
+            || self.expiry_secs > MAX_SOS_GROUP_NOTICE_EXPIRY_SECS
+        {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let _ = derive_open_src_id(&self.open_pub)?;
+        if let Some((lat_e7, lon_e7)) = self.position {
+            if !(-900_000_000..=900_000_000).contains(&lat_e7)
+                || !(-1_800_000_000..=1_800_000_000).contains(&lon_e7)
+            {
+                return Err(CryptoError::InvalidMetadata);
+            }
+        }
+        let mut w = CborWriter::new(out);
+        let pairs = if self.position.is_some() { 10 } else { 8 };
+        w.write_map_header(pairs)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(0).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(APP_PORT_SOS_GROUP_NOTICE)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(1).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(u64::from(self.kind as u8))
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(2).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_bstr(&self.incident_id)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(3).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_bstr(&self.open_pub)
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(4).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(u64::from(self.seq))
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(5).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(u64::from(self.secs_since_activation))
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(6).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(u64::from(self.expiry_secs))
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(7).map_err(|_| CryptoError::FrameTooLarge)?;
+        w.write_uint(u64::from(self.off_home))
+            .map_err(|_| CryptoError::FrameTooLarge)?;
+        if let Some((lat_e7, lon_e7)) = self.position {
+            w.write_uint(8).map_err(|_| CryptoError::FrameTooLarge)?;
+            w.write_int(i64::from(lat_e7))
+                .map_err(|_| CryptoError::FrameTooLarge)?;
+            w.write_uint(9).map_err(|_| CryptoError::FrameTooLarge)?;
+            w.write_int(i64::from(lon_e7))
+                .map_err(|_| CryptoError::FrameTooLarge)?;
+        }
+        Ok(w.len())
+    }
+
+    /// Strictly decode and validate a Deterministic CBOR `SosGroupNotice` (`app_port = 8`).
+    pub fn decode_cbor(cbor: &[u8]) -> Result<Self, CryptoError> {
+        validate_deterministic_cbor(cbor).map_err(|_| CryptoError::InvalidMetadata)?;
+        let has_pos = match cbor.first().copied() {
+            Some(0xA8) => false,
+            Some(0xAA) => true,
+            _ => return Err(CryptoError::InvalidMetadata),
+        };
+        let rest = cbor.get(1..).ok_or(CryptoError::InvalidMetadata)?;
+        let mut r = CborReader::new(rest);
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 0
+            || r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != APP_PORT_SOS_GROUP_NOTICE
+        {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 1 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let kind =
+            SosGroupNoticeKind::from_u64(r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?)
+                .ok_or(CryptoError::InvalidMetadata)?;
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 2 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let inc_s = r.read_bytes().map_err(|_| CryptoError::InvalidMetadata)?;
+        if inc_s.len() != 8 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let mut incident_id = [0u8; 8];
+        incident_id.copy_from_slice(inc_s);
+        if incident_id == [0u8; 8] {
+            return Err(CryptoError::InvalidMetadata);
+        }
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 3 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let pub_s = r.read_bytes().map_err(|_| CryptoError::InvalidMetadata)?;
+        if pub_s.len() != 32 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let mut open_pub = [0u8; 32];
+        open_pub.copy_from_slice(pub_s);
+        let _ = derive_open_src_id(&open_pub)?;
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 4 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let seq = u16::try_from(r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?)
+            .map_err(|_| CryptoError::InvalidMetadata)?;
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 5 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let secs_since_activation =
+            u32::try_from(r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?)
+                .map_err(|_| CryptoError::InvalidMetadata)?;
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 6 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let expiry_secs = u32::try_from(r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?)
+            .map_err(|_| CryptoError::InvalidMetadata)?;
+        if expiry_secs == 0 || expiry_secs > MAX_SOS_GROUP_NOTICE_EXPIRY_SECS {
+            return Err(CryptoError::InvalidMetadata);
+        }
+
+        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 7 {
+            return Err(CryptoError::InvalidMetadata);
+        }
+        let off_home = match r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? {
+            0 => false,
+            1 => true,
+            _ => return Err(CryptoError::InvalidMetadata),
+        };
+
+        let position = if has_pos {
+            if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 8 {
+                return Err(CryptoError::InvalidMetadata);
+            }
+            let lat_e7 = i32::try_from(r.read_int().map_err(|_| CryptoError::InvalidMetadata)?)
+                .map_err(|_| CryptoError::InvalidMetadata)?;
+            if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 9 {
+                return Err(CryptoError::InvalidMetadata);
+            }
+            let lon_e7 = i32::try_from(r.read_int().map_err(|_| CryptoError::InvalidMetadata)?)
+                .map_err(|_| CryptoError::InvalidMetadata)?;
+            if !(-900_000_000..=900_000_000).contains(&lat_e7)
+                || !(-1_800_000_000..=1_800_000_000).contains(&lon_e7)
+            {
+                return Err(CryptoError::InvalidMetadata);
+            }
+            Some((lat_e7, lon_e7))
+        } else {
+            None
+        };
+
+        r.finish().map_err(|_| CryptoError::InvalidMetadata)?;
+        Ok(Self {
+            kind,
+            incident_id,
+            open_pub,
+            seq,
+            secs_since_activation,
+            expiry_secs,
+            off_home,
+            position,
+        })
+    }
+}
 
 /// RFC-0003 §5.1 Mode A Sender Key Distribution payload (`app_port = 3`, DM-only).
 ///

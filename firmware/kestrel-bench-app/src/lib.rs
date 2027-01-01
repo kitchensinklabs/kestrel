@@ -348,7 +348,10 @@ use kestrel_core::gateway::{
     BridgePolicyRule, GatewayDir, GatewayPayloadKind, MAX_GATEWAY_PAYLOAD_LEN, MAX_NET_TAG_LEN,
     MAX_ORIGIN_ADDR_LEN, MAX_ORIGIN_LABEL_LEN, MAX_ORIGIN_MSG_ID_LEN,
 };
-use kestrel_core::group::{GroupChannel, GroupMode};
+use kestrel_core::group::{
+    GroupChannel, GroupMode, SosGroupNotice, SosGroupNoticeKind,
+    DEFAULT_SOS_GROUP_NOTICE_EXPIRY_SECS, MAX_SOS_GROUP_NOTICE_CBOR_LEN,
+};
 use kestrel_core::noise::NoiseHandshake;
 use kestrel_core::open::{
     parse_open_pre_verify, DistressBuildOutcome, OpenFrameParams, OpenIdentity, OpenPosition,
@@ -1662,10 +1665,20 @@ const fn cad_defer_ms(cad_retries: u8, jitter_ms: u64) -> u64 {
 ///    the older one (ties go to `QS` own `DISTRESS`). Every busy deferral advances the `QS` slot's
 ///    `send_at_ms`, so trailing frames always make progress without starving the held `DISTRESS`.
 ///    When no `QS` slot is in long-hold, returns the first ready non-SOS slot (matching `main`).
+#[cfg(test)]
 fn select_ready_tx_slot(
     tx_queue: &[PendingTx; MAX_PENDING_TX],
     now: u64,
     allow_non_sos: bool,
+) -> Option<usize> {
+    select_ready_tx_slot_opts(tx_queue, now, allow_non_sos, true)
+}
+
+fn select_ready_tx_slot_opts(
+    tx_queue: &[PendingTx; MAX_PENDING_TX],
+    now: u64,
+    allow_non_sos: bool,
+    allow_sos: bool,
 ) -> Option<usize> {
     let mut first_urgent: Option<usize> = None;
     let mut best_qs_held: Option<(usize, u64)> = None;
@@ -1678,6 +1691,9 @@ fn select_ready_tx_slot(
             continue;
         }
         if slot.tx_class.is_sos_emergency() {
+            if !allow_sos {
+                continue;
+            }
             if is_qs_long_held(slot) {
                 if best_qs_held.is_none_or(|(_, t)| slot.send_at_ms < t) {
                     best_qs_held = Some((i, slot.send_at_ms));
@@ -1686,6 +1702,9 @@ fn select_ready_tx_slot(
                 first_urgent = Some(i);
             }
         } else if slot.tx_class.is_sos_rescue_dm() {
+            if !allow_sos {
+                continue;
+            }
             if first_rescue_dm.is_none() {
                 first_rescue_dm = Some(i);
             }
@@ -2264,6 +2283,212 @@ impl ActiveRescueAttempt {
             last_msg1_ms: 0,
             saved_home_lora: None,
         }
+    }
+}
+
+/// R-07 v2.1 §8 wrap-safe `u32` deadline check (`49.7`-day millisecond wrap safe).
+#[inline]
+#[must_use]
+pub(crate) const fn wrap_u32_reached(now_ms: u32, deadline_ms: u32) -> bool {
+    (now_ms.wrapping_sub(deadline_ms) as i32) >= 0
+}
+
+const SOS_GROUP_PHASE_IDLE: u8 = 0;
+const SOS_GROUP_PHASE_ANNOUNCING: u8 = 1;
+const SOS_GROUP_PHASE_ON_RENDEZVOUS: u8 = 2;
+const SOS_GROUP_PHASE_HB_LISTEN: u8 = 3;
+const SOS_GROUP_PHASE_STAND_DOWN: u8 = 4;
+
+const SOS_GROUP_ANNOUNCE_CAP_MS: u32 = 5_000;
+const SOS_GROUP_ANNOUNCE_RETRY_GAP_MS: u32 = 2_200;
+const SOS_GROUP_HB_FIRST_MS: u32 = 180_000;
+const SOS_GROUP_HB_HOUR1_MS: u32 = 900_000;
+const SOS_GROUP_HB_STEADY_MS: u32 = 1_800_000;
+const SOS_GROUP_HB_LISTEN_MS: u32 = 10_000;
+const SOS_GROUP_RESCUE_YIELD_MS: u32 = 60_000;
+const SOS_GROUP_R4_LISTEN_MS: u32 = 302_000;
+const SOS_GROUP_R4_MAX_LISTENS_PER_HOUR: u8 = 3;
+const SOS_GROUP_MAX_HOLD_ENTRIES: usize = 2;
+const SOS_GROUP_R4_NONE: u8 = 0xFF;
+
+const HOLD_FLAG_ACTIVE: u8 = 1 << 0;
+const HOLD_FLAG_TOMBSTONE: u8 = 1 << 1;
+const HOLD_FLAG_ALARMED: u8 = 1 << 2;
+const HOLD_FLAG_OFF_HOME: u8 = 1 << 3;
+const HOLD_FLAG_RESHARED: u8 = 1 << 4;
+
+/// Compact 32-byte member hold-table entry (`R-07 v2.1 §3.5 & §8`, `M6`).
+#[derive(Clone, Copy)]
+struct SosGroupHoldEntry {
+    sender_id: [u8; 8],
+    incident_id: [u8; 8],
+    open_src_id: [u8; 8],
+    expiry_ms: u32,
+    listen_hour_start_s: u16,
+    flags: u8,
+    group_and_listens: u8,
+}
+
+impl SosGroupHoldEntry {
+    const fn empty() -> Self {
+        Self {
+            sender_id: [0u8; 8],
+            incident_id: [0u8; 8],
+            open_src_id: [0u8; 8],
+            expiry_ms: 0,
+            listen_hour_start_s: 0,
+            flags: 0,
+            group_and_listens: 0,
+        }
+    }
+
+    const fn is_active(&self) -> bool {
+        (self.flags & HOLD_FLAG_ACTIVE) != 0
+    }
+
+    const fn is_tombstone(&self) -> bool {
+        (self.flags & HOLD_FLAG_TOMBSTONE) != 0
+    }
+
+    const fn is_off_home(&self) -> bool {
+        (self.flags & HOLD_FLAG_OFF_HOME) != 0
+    }
+
+    const fn group_idx(&self) -> u8 {
+        self.group_and_listens & 0x0F
+    }
+
+    const fn listens_in_hour(&self) -> u8 {
+        self.group_and_listens >> 4
+    }
+
+    fn set_group_and_listens(&mut self, group_idx: u8, listens: u8) {
+        self.group_and_listens = (group_idx & 0x0F) | ((listens.min(15)) << 4);
+    }
+}
+
+/// Compact 96-byte combined victim + member state for R-07 Part 1 (`v2.1–v2.3` + DE-08 Option B).
+#[derive(Clone, Copy)]
+struct SosGroupState {
+    active_incident_id: [u8; 8],
+    deadline_ms: u32,
+    next_try_ms: u32,
+    last_rescue_rx_ms: u32,
+    r4_until_ms: u32,
+    seq: u16,
+    phase: u8,
+    hb_index: u8,
+    /// Packed victim controls: bits 0..2 `tries_left`, bits 2..4 `stand_down_left`,
+    /// bits 4..6 `group_mask`, bit 6 `off_home`, bit 7 `has_rescue_rx`.
+    packed_ctrl: u8,
+    /// Active R4 targeted-listen hold-entry index (`0..2`), or `0xFF` when inactive.
+    r4_entry_idx: u8,
+    /// Pending R4 listen trigger index (`0..2`) awaiting pass-on drain, or `0xFF`.
+    r4_pending_idx: u8,
+    /// Monotonic count of first-notice group SOS alarms raised (`R-07 v2.1 §6`).
+    alarm_count: u8,
+    holds: [SosGroupHoldEntry; SOS_GROUP_MAX_HOLD_ENTRIES],
+}
+
+impl SosGroupState {
+    const fn empty() -> Self {
+        Self {
+            active_incident_id: [0u8; 8],
+            deadline_ms: 0,
+            next_try_ms: 0,
+            last_rescue_rx_ms: 0,
+            r4_until_ms: 0,
+            seq: 0,
+            phase: SOS_GROUP_PHASE_IDLE,
+            hb_index: 0,
+            packed_ctrl: 0,
+            r4_entry_idx: SOS_GROUP_R4_NONE,
+            r4_pending_idx: SOS_GROUP_R4_NONE,
+            alarm_count: 0,
+            holds: [SosGroupHoldEntry::empty(); SOS_GROUP_MAX_HOLD_ENTRIES],
+        }
+    }
+
+    const fn tries_left(&self) -> u8 {
+        self.packed_ctrl & 0x03
+    }
+
+    fn set_tries_left(&mut self, v: u8) {
+        self.packed_ctrl = (self.packed_ctrl & !0x03) | (v & 0x03);
+    }
+
+    const fn stand_down_left(&self) -> u8 {
+        (self.packed_ctrl >> 2) & 0x03
+    }
+
+    fn set_stand_down_left(&mut self, v: u8) {
+        self.packed_ctrl = (self.packed_ctrl & !0x0C) | ((v & 0x03) << 2);
+    }
+
+    const fn group_mask(&self) -> u8 {
+        (self.packed_ctrl >> 4) & 0x03
+    }
+
+    fn set_group_mask(&mut self, v: u8) {
+        self.packed_ctrl = (self.packed_ctrl & !0x30) | ((v & 0x03) << 4);
+    }
+
+    const fn is_off_home(&self) -> bool {
+        (self.packed_ctrl & (1 << 6)) != 0
+    }
+
+    fn set_off_home(&mut self, v: bool) {
+        if v {
+            self.packed_ctrl |= 1 << 6;
+        } else {
+            self.packed_ctrl &= !(1 << 6);
+        }
+    }
+
+    const fn has_rescue_rx(&self) -> bool {
+        (self.packed_ctrl & (1 << 7)) != 0
+    }
+
+    fn note_rescue_rx(&mut self, now: u64) {
+        self.last_rescue_rx_ms = now as u32;
+        self.packed_ctrl |= 1 << 7;
+    }
+
+    const fn is_announcing_off_home(&self) -> bool {
+        self.phase == SOS_GROUP_PHASE_ANNOUNCING && self.is_off_home()
+    }
+
+    const fn is_victim_on_rendezvous_stay(&self) -> bool {
+        self.phase == SOS_GROUP_PHASE_ON_RENDEZVOUS && self.is_off_home()
+    }
+
+    const fn is_hb_listen_off_home(&self) -> bool {
+        self.phase == SOS_GROUP_PHASE_HB_LISTEN && self.is_off_home()
+    }
+
+    const fn is_r4_listen_active(&self) -> bool {
+        self.r4_entry_idx != SOS_GROUP_R4_NONE
+    }
+
+    const fn next_hb_interval_ms(hb_index: u8) -> u32 {
+        if hb_index == 0 {
+            SOS_GROUP_HB_FIRST_MS
+        } else if hb_index <= 3 {
+            SOS_GROUP_HB_HOUR1_MS
+        } else {
+            SOS_GROUP_HB_STEADY_MS
+        }
+    }
+
+    fn has_active_off_home_hold_for(&self, peer_id: &[u8; 8], now: u64) -> bool {
+        let now_u32 = now as u32;
+        self.holds.iter().any(|e| {
+            e.is_active()
+                && !e.is_tombstone()
+                && e.is_off_home()
+                && &e.sender_id == peer_id
+                && !wrap_u32_reached(now_u32, e.expiry_ms)
+        })
     }
 }
 const SKD_BURST_COALESCE_MS: u64 = 4_000;
@@ -3216,6 +3441,9 @@ pub struct BenchApp<
     rendezvous_scan_last_done_ms: u64,
     /// Timestamp of most recent home-channel LoRa TX (used to hold off scan entry for replies).
     last_home_tx_ms: u64,
+    /// R-07 Part 1 (`v2.1–v2.3`, DE-08 Option B) victim announce/heartbeat/stand-down & member
+    /// hold-table / R4 targeted-listen state (`96 B`).
+    sos_group: SosGroupState,
 }
 
 impl<B: Sx126xBus, C: SerialConsole, G: CryptoRng, T: MonotonicClock, L: StatusLed>
@@ -3627,6 +3855,7 @@ impl<
             rendezvous_scan_until_ms: 0,
             rendezvous_scan_last_done_ms: 0,
             last_home_tx_ms: 0,
+            sos_group: SosGroupState::empty(),
         }
     }
 
@@ -7636,6 +7865,7 @@ impl<
         if self.fault_mode.is_none() {
             self.poll_ble_link_auth(now);
             self.poll_open_sos(now);
+            self.poll_sos_group(now);
             self.poll_rescuer_state(now);
         }
 
@@ -8248,13 +8478,18 @@ impl<
                         .rendezvous_scan_until_ms
                         .saturating_add(RENDEZVOUS_SCAN_RX_DEFER_MAX_MS)
                     && self.radio.is_rx_active()));
-        let ready_idx = select_ready_tx_slot(
-            &self.tx_queue,
-            now,
-            (self.ble_only || self.region_configured)
-                && !self.rescue_attempt.rf_stay_off_home
-                && !defer_home_for_rdv_rx,
-        );
+        let victim_stay =
+            self.open_sos.is_distress_active() && self.sos_group.is_victim_on_rendezvous_stay();
+        let r4_rx_only = self.sos_group.is_r4_listen_active();
+        let allow_non_sos = (self.ble_only || self.region_configured)
+            && !self.rescue_attempt.rf_stay_off_home
+            && !defer_home_for_rdv_rx
+            && !victim_stay
+            && !r4_rx_only;
+        let allow_sos = !self.sos_group.is_announcing_off_home()
+            && !self.sos_group.is_hb_listen_off_home()
+            && !r4_rx_only;
+        let ready_idx = select_ready_tx_slot_opts(&self.tx_queue, now, allow_non_sos, allow_sos);
         if let Some(idx) = ready_idx {
             let mut copy = [0u8; LORA_MAX_FRAME_LEN];
             let (
@@ -8506,12 +8741,15 @@ impl<
                     );
                     return;
                 }
-                // A5 (`R-03`) & DE-01 v1.5 §2.3: Save home preset before per-slot SOS retune when
-                // region is configured AND NOT on an active rescuer off-home RF stay (`rf_stay_off_home`),
-                // retune fail-closed, and restore home immediately after TX completes unless staying.
+                // A5 (`R-03`), DE-01 v1.5 §2.3 & DE-08 Option B (`R-07 v2.1 §3.2`): Save home
+                // preset before per-slot SOS retune when region is configured AND NOT on an active
+                // off-home stay (rescuer Choice 2 stay OR victim DE-08 Option B stay).
+                let stay_off_home = self.rescue_attempt.rf_stay_off_home
+                    || (self.open_sos.is_distress_active()
+                        && self.sos_group.is_victim_on_rendezvous_stay());
                 let home_restore_cfg = if let Some(preset) = sos_slot_preset {
                     let saved_home = if self.region_configured
-                        && !self.rescue_attempt.rf_stay_off_home
+                        && !stay_off_home
                         && !self.is_rendezvous_scan_active()
                     {
                         Some(self.lora_cfg)
@@ -10857,6 +11095,9 @@ impl<
                 let is_any_rescue_dm = is_rescue_dm || is_rescue_initiator_dm;
                 let is_pinned = self.node.keystore().get(&src_id).is_some_and(|r| r.pinned);
                 let rescue_unverified = is_any_rescue_dm && !is_pinned;
+                if is_rescue_dm {
+                    self.sos_group.note_rescue_rx(now);
+                }
                 if is_rescue_dm && self.open_sos.dm_window_mut().on_dm_established(src_id, now) {
                     let _ = self
                         .node
@@ -11386,6 +11627,20 @@ impl<
                 let pt = pt_out.get(..plaintext_len).unwrap_or(&[]);
                 if let Ok(gw_env) = GatewayEnvelope::decode_cbor(pt) {
                     self.handle_gateway_envelope_rx(&gw_env, src_id, src_str, via_ble);
+                } else if let Ok(sos_notice) = SosGroupNotice::decode_cbor(pt) {
+                    if individually_signed {
+                        self.handle_sos_group_notice_rx(
+                            group_idx,
+                            src_id,
+                            src_str,
+                            sos_notice,
+                            frame,
+                            hdr.hop_limit,
+                            report.relay_len > 0,
+                            via_ble,
+                            now,
+                        );
+                    }
                 } else {
                     let text = extract_text_from_cbor(pt);
                     self.set_headline(if via_ble {
@@ -16915,6 +17170,31 @@ impl<
                     &mut frame,
                 )
                 .map(|n| (n, false))
+        } else if !use_any_rescue
+            && self.node.has_dm_session(&peer_id)
+            && self.sos_group.has_active_off_home_hold_for(&peer_id, now)
+        {
+            // R-07 v2.2 §5.5 & v2.3 §1–2: Recipient's off-home SOS notice is held — enqueue
+            // ordinary established-session private DM with `attempts_sent = 0` (zero frames aired
+            // until next verified heartbeat, stand-down, DISTRESS_CANCEL, or expiry; max 2/peer).
+            dh_buf.zeroize();
+            match self
+                .node
+                .send_dm_held_for_heartbeat(peer_id, payload, 3, now, &mut frame)
+            {
+                Ok(_) => {
+                    self.set_headline("DM HELD");
+                    self.set_last_msg("WILL SEND AT CHECK-IN");
+                    self.display_dirty = true;
+                    return true;
+                }
+                Err(_) => {
+                    self.set_headline("DM HELD (LIMIT)");
+                    self.set_last_msg("WILL SEND AT CHECK-IN");
+                    self.display_dirty = true;
+                    return false;
+                }
+            }
         } else {
             // LoRa peer: NEVER silently fall back to BLE-only when LoRa duty cycle is spent;
             // fail honestly so the caller knows the DM was not queued for LoRa.
@@ -18096,6 +18376,7 @@ impl<
             self.sync_sos_protected_peers(now);
             self.cancel_rf_target = cancel_target;
             self.sos_arm = SosArmState::Idle;
+            self.on_sos_group_cancelled(now);
             self.enforce_sos_leaf_role();
             self.display_dirty = true;
             match save_state {
@@ -18779,6 +19060,7 @@ impl<
         self.rendezvous_scan_next_ms = 0;
         self.rendezvous_scan_until_ms = 0;
         self.rendezvous_scan_last_done_ms = 0;
+        self.sos_group = SosGroupState::empty();
         self.node.set_sos_protected_peers([None; 2]);
     }
 
@@ -18917,6 +19199,38 @@ impl<
         self.rendezvous_scan_next_ms = 0;
     }
 
+    /// Returns `true` iff this off-home victim is currently staying on the SOS rendezvous preset
+    /// under `DE-08 Option B` (`R-07 v2.1 §3.2`).
+    #[must_use]
+    pub fn is_victim_on_rendezvous_stay(&self) -> bool {
+        self.open_sos.is_distress_active() && self.sos_group.is_victim_on_rendezvous_stay()
+    }
+
+    /// Returns `true` iff this off-home member is currently in a bounded receive-only R4 targeted
+    /// listen on its own region's SOS rendezvous preset (`R-07 v2.1 §3.5`, `M5`).
+    #[must_use]
+    pub const fn is_r4_targeted_listen_active(&self) -> bool {
+        self.sos_group.is_r4_listen_active()
+    }
+
+    /// Monotonic count of first-notice group SOS alarms raised on this device (`R-07 v2.1 §6`).
+    #[must_use]
+    pub const fn sos_group_alarm_count(&self) -> u8 {
+        self.sos_group.alarm_count
+    }
+
+    /// Returns `true` iff an unexpired verified SOS group notice is currently held for `peer_id`.
+    #[must_use]
+    pub fn has_sos_group_hold_for(&self, peer_id: &[u8; 8], now: u64) -> bool {
+        let now_u32 = now as u32;
+        self.sos_group.holds.iter().any(|e| {
+            e.is_active()
+                && !e.is_tombstone()
+                && &e.sender_id == peer_id
+                && !wrap_u32_reached(now_u32, e.expiry_ms)
+        })
+    }
+
     fn home_differs_from_rendezvous(&self) -> bool {
         if self.ble_only || !self.region_configured {
             return false;
@@ -18943,21 +19257,28 @@ impl<
     }
 
     #[inline(never)]
-    fn exit_rendezvous_scan(&mut self, now: u64) {
-        self.rendezvous_scan_state = RENDEZVOUS_SCAN_INACTIVE;
+    fn restore_home_lora_cfg(&mut self, now: u64) -> bool {
         if self.ble_only || !self.region_configured {
-            return;
+            return false;
         }
-        let home_cfg = self.home_lora_cfg();
-        if self.apply_lora_cfg(home_cfg) {
+        let rcfg = self.home_lora_cfg();
+        if self.apply_lora_cfg(rcfg) {
             self.pre_sos_lora_restore = None;
+            true
         } else {
             self.radio_ready = false;
             let now_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
             self.sos_radio_recovery_next_s = now_s.saturating_add(5);
             self.set_headline("RADIO FAULT");
             self.display_dirty = true;
+            false
         }
+    }
+
+    #[inline(never)]
+    fn exit_rendezvous_scan(&mut self, now: u64) {
+        self.rendezvous_scan_state = RENDEZVOUS_SCAN_INACTIVE;
+        let _ = self.restore_home_lora_cfg(now);
     }
 
     #[inline(never)]
@@ -18967,6 +19288,7 @@ impl<
             && self.fault_mode.is_none()
             && self.radio_ready
             && !self.rescue_attempt.rf_stay_off_home
+            && !self.sos_group.is_r4_listen_active()
             && !self.open_sos.is_distress_active()
             && !self.open_sos.has_pending_cancel();
         if !eligible {
@@ -18974,6 +19296,7 @@ impl<
             self.rendezvous_scan_last_done_ms = 0;
             if self.is_rendezvous_scan_active() {
                 if !self.rescue_attempt.rf_stay_off_home
+                    && !self.sos_group.is_r4_listen_active()
                     && !self.open_sos.is_distress_active()
                     && !self.open_sos.has_pending_cancel()
                     && self.region_configured
@@ -19068,6 +19391,620 @@ impl<
                 };
                 self.rendezvous_scan_until_ms = now.saturating_add(w_ms);
                 self.rendezvous_scan_next_ms = now.saturating_add(p_ms);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn enter_r4_targeted_listen(&mut self, entry_idx: usize, now: u64) -> bool {
+        if !self.home_differs_from_rendezvous()
+            || self.ble_only
+            || !self.region_configured
+            || !self.radio_ready
+            || self.open_sos.is_distress_active()
+            || self.rescue_attempt.rf_stay_off_home
+            || self.sos_group.is_r4_listen_active()
+        {
+            return false;
+        }
+        let now_s = ((now / 1_000) & 0xFFFF) as u16;
+        let Some(entry) = self.sos_group.holds.get_mut(entry_idx) else {
+            return false;
+        };
+        if !entry.is_active() || entry.is_tombstone() {
+            return false;
+        }
+        let g_idx = entry.group_idx();
+        let elapsed_s = now_s.wrapping_sub(entry.listen_hour_start_s);
+        let listens = if entry.listens_in_hour() == 0 || elapsed_s >= 3_600 {
+            entry.listen_hour_start_s = now_s;
+            0
+        } else {
+            entry.listens_in_hour()
+        };
+        if listens >= SOS_GROUP_R4_MAX_LISTENS_PER_HOUR {
+            return false;
+        }
+        entry.set_group_and_listens(g_idx, listens.saturating_add(1));
+
+        // M5: Receiver derives the rendezvous preset from its OWN region, never from the notice,
+        // and tunes strictly receive-only without boosting operator TX power.
+        let preset = self.region.sos_rendezvous();
+        if self.pre_sos_lora_restore.is_none() {
+            self.pre_sos_lora_restore =
+                Some((self.lora_cfg.tx_power_dbm, self.lora_cfg.preamble_syms));
+        }
+        let mut rcfg = self.lora_cfg;
+        rcfg.frequency_hz = preset.frequency_hz;
+        rcfg.bandwidth_khz = preset.bandwidth_khz;
+        rcfg.spreading_factor = preset.spreading_factor;
+        rcfg.coding_rate_denom = preset.coding_rate_denom;
+        rcfg.preamble_syms = preset.preamble_syms;
+        if self.apply_lora_cfg(rcfg) {
+            self.sos_group.r4_entry_idx = entry_idx as u8;
+            self.sos_group.r4_until_ms = (now as u32).wrapping_add(SOS_GROUP_R4_LISTEN_MS);
+            true
+        } else {
+            self.radio_ready = false;
+            let rec_s = (now / 1_000).min(u64::from(u32::MAX)) as u32;
+            self.sos_radio_recovery_next_s = rec_s.saturating_add(5);
+            self.set_headline("RADIO FAULT");
+            self.display_dirty = true;
+            false
+        }
+    }
+
+    #[inline(never)]
+    fn exit_r4_targeted_listen(&mut self, now: u64) {
+        if !self.sos_group.is_r4_listen_active() {
+            return;
+        }
+        self.sos_group.r4_entry_idx = SOS_GROUP_R4_NONE;
+        if !self.rescue_attempt.rf_stay_off_home && !self.open_sos.is_distress_active() {
+            let _ = self.restore_home_lora_cfg(now);
+        }
+    }
+
+    #[inline(never)]
+    fn send_sos_group_notice_to_mask(&mut self, kind: SosGroupNoticeKind, now: u64) -> bool {
+        let mask = self.sos_group.group_mask();
+        let inc_id = self.sos_group.active_incident_id;
+        if mask == 0 || inc_id == [0u8; 8] || self.ble_only || !self.region_configured {
+            return false;
+        }
+        let Some(open_pub) = self.open_identity.as_ref().map(|id| *id.open_pub()) else {
+            return false;
+        };
+        self.sos_group.seq = self.sos_group.seq.saturating_add(1);
+        let secs = now
+            .saturating_sub(self.sos_activated_ms)
+            .min(u64::from(u32::MAX) * 1_000)
+            / 1_000;
+        let position = self
+            .current_open_position(now)
+            .map(|p| (p.lat_e7, p.lon_e7));
+        let notice = SosGroupNotice {
+            kind,
+            incident_id: inc_id,
+            open_pub,
+            seq: self.sos_group.seq,
+            secs_since_activation: secs as u32,
+            expiry_secs: DEFAULT_SOS_GROUP_NOTICE_EXPIRY_SECS,
+            off_home: self.sos_group.is_off_home(),
+            position,
+        };
+        let mut cbor = [0u8; MAX_SOS_GROUP_NOTICE_CBOR_LEN];
+        let Ok(cbor_len) = notice.encode_cbor(&mut cbor) else {
+            return false;
+        };
+        let payload = cbor.get(..cbor_len).unwrap_or(&[]);
+        let mut any_queued = false;
+        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
+        for g_idx in 0..2usize {
+            if (mask & (1u8 << g_idx)) == 0 {
+                continue;
+            }
+            let eligible = self.node.group(g_idx).is_some_and(|g| {
+                g.mode() == GroupMode::SignedSenderKeys && g.group_id() != &BENCH_GROUP_ID
+            });
+            if !eligible {
+                continue;
+            }
+            if let Ok(n) = self.node.send_group(g_idx, payload, 3, false, &mut frame) {
+                if let Some(f) = frame.get(..n) {
+                    let tag = match kind {
+                        SosGroupNoticeKind::Notice => "GROUP_SOS",
+                        SosGroupNoticeKind::Heartbeat => "GROUP_SOS_HB",
+                        SosGroupNoticeKind::StandDown => "GROUP_SOS_SD",
+                    };
+                    if self.enqueue_tx(f, now, tag) {
+                        any_queued = true;
+                    }
+                }
+            }
+        }
+        any_queued
+    }
+
+    #[inline(never)]
+    fn on_sos_group_activated(&mut self, inc_id: [u8; 8], is_test: bool, now: u64) {
+        self.sos_group.r4_entry_idx = SOS_GROUP_R4_NONE;
+        self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
+        if is_test || self.ble_only || !self.region_configured {
+            self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
+            self.sos_group.set_group_mask(0);
+            self.sos_group.set_off_home(false);
+            return;
+        }
+        // R-07 v2.1 §3.1 & §4 need 1: up to 2 private Mode A groups; NEVER Mode B or public
+        // `BENCH_GROUP_ID`.
+        let mut mask = 0u8;
+        for g_idx in 0..2usize {
+            if self.node.group(g_idx).is_some_and(|g| {
+                g.mode() == GroupMode::SignedSenderKeys && g.group_id() != &BENCH_GROUP_ID
+            }) {
+                mask |= 1u8 << g_idx;
+            }
+        }
+        let off_home = self.home_differs_from_rendezvous();
+        let now_u32 = now as u32;
+        self.sos_group.active_incident_id = inc_id;
+        self.sos_group.seq = 0;
+        self.sos_group.hb_index = 0;
+        self.sos_group.set_stand_down_left(0);
+        self.sos_group.set_group_mask(mask);
+        self.sos_group.set_off_home(off_home);
+        self.sos_group.packed_ctrl &= !(1 << 7); // clear has_rescue_rx
+        if mask != 0 {
+            self.sos_group.phase = SOS_GROUP_PHASE_ANNOUNCING;
+            self.sos_group.set_tries_left(2);
+            self.sos_group.deadline_ms = now_u32.wrapping_add(SOS_GROUP_ANNOUNCE_CAP_MS);
+            self.sos_group.next_try_ms = now_u32;
+        } else if off_home {
+            self.sos_group.phase = SOS_GROUP_PHASE_ON_RENDEZVOUS;
+            self.sos_group.set_tries_left(0);
+            self.sos_group.deadline_ms = now_u32.wrapping_add(SOS_GROUP_HB_FIRST_MS);
+        } else {
+            self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
+            self.sos_group.set_tries_left(0);
+        }
+    }
+
+    #[inline(never)]
+    fn on_sos_group_cancelled(&mut self, now: u64) {
+        for slot in &mut self.tx_queue {
+            if slot.used && matches!(slot.tag, "GROUP_SOS" | "GROUP_SOS_HB") {
+                *slot = PendingTx::empty();
+            }
+        }
+        if self.sos_group.is_off_home() {
+            let _ = self.restore_home_lora_cfg(now);
+        }
+        let mask = self.sos_group.group_mask();
+        let inc_id = self.sos_group.active_incident_id;
+        if mask != 0 && inc_id != [0u8; 8] && !self.ble_only && self.region_configured {
+            let _ = self.send_sos_group_notice_to_mask(SosGroupNoticeKind::StandDown, now);
+            self.sos_group.phase = SOS_GROUP_PHASE_STAND_DOWN;
+            self.sos_group.set_stand_down_left(2);
+            let iv = SosGroupState::next_hb_interval_ms(self.sos_group.hb_index);
+            self.sos_group.deadline_ms = (now as u32).wrapping_add(iv);
+        } else {
+            self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
+            self.sos_group.set_stand_down_left(0);
+        }
+    }
+
+    #[inline(never)]
+    fn poll_sos_group(&mut self, now: u64) {
+        let now_u32 = now as u32;
+        // 1. Expire member hold entries & tombstones using wrap-safe u32 comparisons (R-07 v2.1 §8).
+        for idx in 0..SOS_GROUP_MAX_HOLD_ENTRIES {
+            let expired_sender = self.sos_group.holds.get(idx).and_then(|e| {
+                if (e.is_active() || e.is_tombstone()) && wrap_u32_reached(now_u32, e.expiry_ms) {
+                    Some((e.sender_id, e.is_active() && !e.is_tombstone()))
+                } else {
+                    None
+                }
+            });
+            if let Some((sender_id, was_active)) = expired_sender {
+                if let Some(slot) = self.sos_group.holds.get_mut(idx) {
+                    *slot = SosGroupHoldEntry::empty();
+                }
+                if self.sos_group.r4_entry_idx == idx as u8 {
+                    self.exit_r4_targeted_listen(now);
+                }
+                if self.sos_group.r4_pending_idx == idx as u8 {
+                    self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
+                }
+                if was_active {
+                    let _ = self.node.release_all_held_dms_for_peer(&sender_id, now);
+                }
+            }
+        }
+
+        // 2. Member R4 targeted listen lifecycle (receive-only, <= 302 s, <= 3/h per incident).
+        if self.sos_group.is_r4_listen_active() {
+            if self.rescue_attempt.rf_stay_off_home
+                || self.open_sos.is_distress_active()
+                || !self.region_configured
+                || self.ble_only
+            {
+                self.sos_group.r4_entry_idx = SOS_GROUP_R4_NONE;
+            } else if wrap_u32_reached(now_u32, self.sos_group.r4_until_ms) {
+                self.exit_r4_targeted_listen(now);
+            }
+        } else if self.sos_group.r4_pending_idx != SOS_GROUP_R4_NONE {
+            let pass_pending = self
+                .tx_queue
+                .iter()
+                .any(|s| s.used && matches!(s.tag, "GROUP_SOS_PASS" | "RELAY_LOCAL"));
+            if !pass_pending {
+                let idx = usize::from(self.sos_group.r4_pending_idx);
+                self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
+                let _ = self.enter_r4_targeted_listen(idx, now);
+            }
+        }
+
+        // 3. Victim announce / DE-08 Option B stay / heartbeat / stand-down state machine.
+        match self.sos_group.phase {
+            SOS_GROUP_PHASE_ANNOUNCING => {
+                if !self.open_sos.is_distress_active() {
+                    self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
+                    return;
+                }
+                if wrap_u32_reached(now_u32, self.sos_group.deadline_ms) {
+                    for slot in &mut self.tx_queue {
+                        if slot.used && slot.tag == "GROUP_SOS" {
+                            *slot = PendingTx::empty();
+                        }
+                    }
+                    self.sos_group.set_tries_left(0);
+                    self.sos_group.phase = SOS_GROUP_PHASE_ON_RENDEZVOUS;
+                    self.sos_group.deadline_ms = now_u32.wrapping_add(SOS_GROUP_HB_FIRST_MS);
+                    if self.sos_group.is_off_home() {
+                        let preset = self.region.sos_rendezvous();
+                        let _ = self.ensure_sos_rendezvous_configured(preset);
+                    }
+                } else if self.sos_group.tries_left() > 0
+                    && wrap_u32_reached(now_u32, self.sos_group.next_try_ms)
+                {
+                    let _ = self.send_sos_group_notice_to_mask(SosGroupNoticeKind::Notice, now);
+                    let rem = self.sos_group.tries_left().saturating_sub(1);
+                    self.sos_group.set_tries_left(rem);
+                    self.sos_group.next_try_ms =
+                        now_u32.wrapping_add(SOS_GROUP_ANNOUNCE_RETRY_GAP_MS);
+                } else if self.sos_group.tries_left() == 0
+                    && !self.tx_queue.iter().any(|s| s.used && s.tag == "GROUP_SOS")
+                {
+                    self.sos_group.phase = SOS_GROUP_PHASE_ON_RENDEZVOUS;
+                    self.sos_group.deadline_ms = now_u32.wrapping_add(SOS_GROUP_HB_FIRST_MS);
+                    if self.sos_group.is_off_home() {
+                        let preset = self.region.sos_rendezvous();
+                        let _ = self.ensure_sos_rendezvous_configured(preset);
+                    }
+                }
+            }
+            SOS_GROUP_PHASE_ON_RENDEZVOUS => {
+                if !self.open_sos.is_distress_active() {
+                    self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
+                    return;
+                }
+                if self.sos_group.group_mask() != 0
+                    && wrap_u32_reached(now_u32, self.sos_group.deadline_ms)
+                {
+                    // R-07 v2.1 §3.3 rescue-yield: never leave an active rescuer mid-conversation.
+                    let rescue_live = self.open_sos.dm_window().established_responder().is_some();
+                    let recent_rescue = self.sos_group.has_rescue_rx()
+                        && now_u32.wrapping_sub(self.sos_group.last_rescue_rx_ms)
+                            < SOS_GROUP_RESCUE_YIELD_MS;
+                    if rescue_live || recent_rescue {
+                        self.sos_group.deadline_ms =
+                            now_u32.wrapping_add(SOS_GROUP_RESCUE_YIELD_MS);
+                    } else if self.sos_group.is_off_home() {
+                        if self.restore_home_lora_cfg(now) {
+                            let _ = self
+                                .send_sos_group_notice_to_mask(SosGroupNoticeKind::Heartbeat, now);
+                            self.sos_group.phase = SOS_GROUP_PHASE_HB_LISTEN;
+                            self.sos_group.deadline_ms =
+                                now_u32.wrapping_add(SOS_GROUP_HB_LISTEN_MS);
+                        }
+                    } else {
+                        let _ =
+                            self.send_sos_group_notice_to_mask(SosGroupNoticeKind::Heartbeat, now);
+                        self.sos_group.hb_index = self.sos_group.hb_index.saturating_add(1);
+                        let iv = SosGroupState::next_hb_interval_ms(self.sos_group.hb_index);
+                        self.sos_group.deadline_ms = now_u32.wrapping_add(iv);
+                    }
+                }
+            }
+            SOS_GROUP_PHASE_HB_LISTEN => {
+                if !self.open_sos.is_distress_active() {
+                    self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
+                    return;
+                }
+                if wrap_u32_reached(now_u32, self.sos_group.deadline_ms) {
+                    let preset = self.region.sos_rendezvous();
+                    let _ = self.ensure_sos_rendezvous_configured(preset);
+                    self.sos_group.hb_index = self.sos_group.hb_index.saturating_add(1);
+                    let iv = SosGroupState::next_hb_interval_ms(self.sos_group.hb_index);
+                    self.sos_group.phase = SOS_GROUP_PHASE_ON_RENDEZVOUS;
+                    self.sos_group.deadline_ms = now_u32.wrapping_add(iv);
+                }
+            }
+            SOS_GROUP_PHASE_STAND_DOWN => {
+                if self.open_sos.is_distress_active() {
+                    return;
+                }
+                if self.sos_group.stand_down_left() > 0
+                    && wrap_u32_reached(now_u32, self.sos_group.deadline_ms)
+                {
+                    let _ = self.send_sos_group_notice_to_mask(SosGroupNoticeKind::StandDown, now);
+                    let rem = self.sos_group.stand_down_left().saturating_sub(1);
+                    self.sos_group.set_stand_down_left(rem);
+                    if rem == 0 {
+                        self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
+                    } else {
+                        let iv = SosGroupState::next_hb_interval_ms(self.sos_group.hb_index);
+                        self.sos_group.deadline_ms = now_u32.wrapping_add(iv);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn handle_sos_group_notice_rx(
+        &mut self,
+        group_idx: usize,
+        src_id: [u8; 8],
+        src_str: &str,
+        notice: SosGroupNotice,
+        raw_frame: &[u8],
+        hop_limit: u8,
+        already_relayed: bool,
+        via_ble: bool,
+        now: u64,
+    ) {
+        let Ok(open_src_id) = notice.open_src_id() else {
+            return;
+        };
+        let g_u8 = (group_idx.min(15)) as u8;
+        let now_u32 = now as u32;
+        // R-07 v2.1 §4 / §11 item 5: refuse already-expired Notice/Heartbeat frames and bound
+        // hold lifetime to 24 h (86,400 s) so a buggy/malicious notice cannot pin a slot forever.
+        if notice.expiry_secs == 0 {
+            return;
+        }
+        let clamped_expiry_s = notice.expiry_secs.min(86_400);
+        let remaining_s = if notice.kind == SosGroupNoticeKind::StandDown {
+            clamped_expiry_s
+        } else {
+            let rem = notice
+                .expiry_secs
+                .saturating_sub(notice.secs_since_activation);
+            if rem == 0 {
+                return;
+            }
+            rem.min(86_400)
+        };
+        let expiry_ms = now_u32.wrapping_add(remaining_s.saturating_mul(1_000));
+
+        if notice.kind == SosGroupNoticeKind::StandDown {
+            // §4 needs 2 & 3: act on StandDown ONLY if signed by victim X (`src_id == sender_id`)
+            // and bound to the exact incident currently held; convert to tombstone for expiry.
+            let mut matched_idx = None;
+            for (idx, e) in self.sos_group.holds.iter_mut().enumerate() {
+                if e.is_active()
+                    && !e.is_tombstone()
+                    && e.group_idx() == g_u8
+                    && e.sender_id == src_id
+                    && e.incident_id == notice.incident_id
+                {
+                    e.flags = (e.flags & !HOLD_FLAG_ACTIVE) | HOLD_FLAG_TOMBSTONE;
+                    e.expiry_ms = expiry_ms;
+                    matched_idx = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = matched_idx {
+                if self.sos_group.r4_entry_idx == idx as u8 {
+                    self.exit_r4_targeted_listen(now);
+                }
+                if self.sos_group.r4_pending_idx == idx as u8 {
+                    self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
+                }
+                let _ = self.node.release_all_held_dms_for_peer(&src_id, now);
+                self.set_headline("GROUP SOS CLEAR");
+                self.set_last_msg(src_str);
+                self.display_dirty = true;
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL GROUP_SOS] stand_down from={} grp={}",
+                    src_str,
+                    group_idx
+                );
+            }
+            return;
+        }
+
+        // Reject replayed Notice/Heartbeat for an already-tombstoned incident (M6 / §4 need 3).
+        if self.sos_group.holds.iter().any(|e| {
+            e.is_tombstone()
+                && e.group_idx() == g_u8
+                && e.sender_id == src_id
+                && e.incident_id == notice.incident_id
+                && !wrap_u32_reached(now_u32, e.expiry_ms)
+        }) {
+            return;
+        }
+
+        // M6: One live slot per `(group, sender)`, bounded to 2 entries.
+        let slot_idx = self
+            .sos_group
+            .holds
+            .iter()
+            .position(|e| e.is_active() && e.group_idx() == g_u8 && e.sender_id == src_id)
+            .or_else(|| {
+                self.sos_group
+                    .holds
+                    .iter()
+                    .position(|e| !e.is_active() && !e.is_tombstone())
+            })
+            .or_else(|| self.sos_group.holds.iter().position(|e| e.is_tombstone()))
+            .unwrap_or(0);
+
+        let (is_new_incident, needs_reshare) =
+            if let Some(e) = self.sos_group.holds.get_mut(slot_idx) {
+                let same_inc = e.is_active()
+                    && !e.is_tombstone()
+                    && e.group_idx() == g_u8
+                    && e.sender_id == src_id
+                    && e.incident_id == notice.incident_id;
+                if same_inc {
+                    e.open_src_id = open_src_id;
+                    e.expiry_ms = expiry_ms;
+                    if notice.off_home {
+                        e.flags |= HOLD_FLAG_OFF_HOME;
+                    } else {
+                        e.flags &= !HOLD_FLAG_OFF_HOME;
+                    }
+                    (false, false)
+                } else {
+                    let mut fl = HOLD_FLAG_ACTIVE | HOLD_FLAG_ALARMED;
+                    if notice.off_home {
+                        fl |= HOLD_FLAG_OFF_HOME;
+                    }
+                    let reshare = !already_relayed
+                        && !via_ble
+                        && !self.ble_only
+                        && self.region_configured
+                        && hop_limit > 0;
+                    if reshare || already_relayed {
+                        fl |= HOLD_FLAG_RESHARED;
+                    }
+                    *e = SosGroupHoldEntry {
+                        sender_id: src_id,
+                        incident_id: notice.incident_id,
+                        open_src_id,
+                        expiry_ms,
+                        listen_hour_start_s: ((now / 1_000) & 0xFFFF) as u16,
+                        flags: fl,
+                        group_and_listens: g_u8 & 0x0F,
+                    };
+                    (true, reshare)
+                }
+            } else {
+                return;
+            };
+
+        // R-07 v2.1 §6 alarm rule: first verified notice/heartbeat for an incident sounds;
+        // subsequent heartbeats for the same incident update silently.
+        if is_new_incident {
+            self.sos_group.alarm_count = self.sos_group.alarm_count.saturating_add(1);
+            self.set_headline("GROUP SOS");
+            self.set_last_msg(src_str);
+            self.display_dirty = true;
+        }
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL GROUP_SOS] kind={} from={} grp={} off_home={} alarm={}",
+            notice.kind as u8,
+            src_str,
+            group_idx,
+            notice.off_home,
+            is_new_incident
+        );
+
+        // R-07 v2.1 §3.1 member pass-on once: preserve victim's Ed25519 signature by forwarding the
+        // raw Mode A frame with `hop_limit - 1` when KestrelNode did not already queue a relay.
+        if needs_reshare && raw_frame.len() <= LORA_MAX_FRAME_LEN && !raw_frame.is_empty() {
+            let mut fwd = [0u8; LORA_MAX_FRAME_LEN];
+            if let Some(dst) = fwd.get_mut(..raw_frame.len()) {
+                dst.copy_from_slice(raw_frame);
+                let new_hl = hop_limit.saturating_sub(1);
+                if let Some(b0) = dst.first_mut() {
+                    *b0 = (*b0 & 0xF0) | (new_hl & 0x0F);
+                }
+                let _ = self.enqueue_tx(dst, now, "GROUP_SOS_PASS");
+            }
+        }
+
+        // R-07 v2.2 §5.5 & v2.3 §1–2: On verified Heartbeat from an off-home victim, release at
+        // most ONE held ordinary DM with 0–2 s random jitter inside the victim's 10 s listen.
+        if notice.kind == SosGroupNoticeKind::Heartbeat && notice.off_home {
+            let mut rb = [0u8; 2];
+            let jitter = if self.rng.fill_bytes(&mut rb).is_ok() {
+                u64::from(u16::from_le_bytes(rb) % 2_000)
+            } else {
+                500
+            };
+            let _ = self
+                .node
+                .release_one_held_dm_for_heartbeat(&src_id, now.saturating_add(jitter));
+        }
+
+        // R-07 v2.1 §3.5 R4 targeted listen: off-home member tunes receive-only to its own
+        // region's rendezvous for up to 302 s (max 3 listens/incident/hour), letting any pass-on
+        // drain on home first.
+        if self.home_differs_from_rendezvous()
+            && !self.open_sos.is_distress_active()
+            && !self.rescue_attempt.rf_stay_off_home
+            && !self.sos_group.is_r4_listen_active()
+        {
+            self.sos_group.r4_pending_idx = slot_idx as u8;
+        }
+    }
+
+    #[inline(never)]
+    fn on_sos_group_distress_rx(&mut self, open_src_id: [u8; 8], incident_id: [u8; 8], now: u64) {
+        // M3 match gate: stop R4 targeted listen immediately on first verified DISTRESS matching
+        // `(open_pub -> open_src_id, incident_id)`.
+        if self.sos_group.is_r4_listen_active() {
+            let idx = usize::from(self.sos_group.r4_entry_idx);
+            let matched = self.sos_group.holds.get(idx).is_some_and(|e| {
+                e.is_active()
+                    && !e.is_tombstone()
+                    && e.open_src_id == open_src_id
+                    && e.incident_id == incident_id
+            });
+            if matched {
+                self.exit_r4_targeted_listen(now);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn on_sos_group_distress_cancel_rx(
+        &mut self,
+        open_src_id: [u8; 8],
+        incident_id: [u8; 8],
+        now: u64,
+    ) {
+        // M4 & §5.5 rule 4: verified DISTRESS_CANCEL from the victim's open key tombstones any
+        // matching group hold, ends R4 listen, and releases all heartbeat-held DMs immediately.
+        for idx in 0..SOS_GROUP_MAX_HOLD_ENTRIES {
+            let matched_sender = self.sos_group.holds.get_mut(idx).and_then(|e| {
+                if e.is_active()
+                    && !e.is_tombstone()
+                    && e.open_src_id == open_src_id
+                    && e.incident_id == incident_id
+                {
+                    e.flags = (e.flags & !HOLD_FLAG_ACTIVE) | HOLD_FLAG_TOMBSTONE;
+                    Some(e.sender_id)
+                } else {
+                    None
+                }
+            });
+            if let Some(sender_id) = matched_sender {
+                if self.sos_group.r4_entry_idx == idx as u8 {
+                    self.exit_r4_targeted_listen(now);
+                }
+                if self.sos_group.r4_pending_idx == idx as u8 {
+                    self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
+                }
+                let _ = self.node.release_all_held_dms_for_peer(&sender_id, now);
             }
         }
     }
@@ -20025,6 +20962,7 @@ impl<
             dst.copy_from_slice(src);
         }
         if let Some(f) = out.get(..total) {
+            self.sos_group.note_rescue_rx(now);
             self.node
                 .record_outbound_frame(self.node.open_epoch(), seq, f);
             if let Some(rs) = reply_slot {
@@ -20622,6 +21560,7 @@ impl<
                     self.purge_sos_emergency_tx_slots();
                     self.cancel_rf_target = None;
                     self.sos_activated_ms = now;
+                    self.on_sos_group_activated(inc_id, is_test, now);
                     self.enforce_sos_leaf_role();
                     self.sync_sos_protected_peers(now);
                     self.display_dirty = true;
@@ -20836,7 +21775,11 @@ impl<
             self.cancel_rf_target = None;
             self.active_sos_max_dwell_ms = 0;
             self.active_sos_duty_permille = 0;
-            if !self.ble_only && self.region_configured {
+            if !self.ble_only
+                && self.region_configured
+                && !self.rescue_attempt.rf_stay_off_home
+                && !self.sos_group.is_r4_listen_active()
+            {
                 let (target_tx_pwr, target_preamble) = self
                     .pre_sos_lora_restore
                     .unwrap_or((self.lora_cfg.tx_power_dbm, self.lora_cfg.preamble_syms));
@@ -21125,6 +22068,11 @@ impl<
                     parsed_opt.as_ref().map(|p| (p.header.epoch, p.header.seq)),
                 );
                 let alarm = push_rep.alarm_active;
+                if kind == kestrel_core::open::OPEN_KIND_DISTRESS {
+                    self.on_sos_group_distress_rx(src_id, incident_id, now);
+                } else if kind == kestrel_core::open::OPEN_KIND_DISTRESS_CANCEL {
+                    self.on_sos_group_distress_cancel_rx(src_id, incident_id, now);
+                }
                 if let Some(old_peer) = push_rep.superseded_rescue_peer {
                     self.finish_rescuer_teardown(old_peer, now);
                 }

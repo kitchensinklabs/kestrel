@@ -3556,12 +3556,17 @@ impl DmSessionKind {
     }
 }
 
+/// Maximum number of ordinary private DMs held per peer for R-07 v2.3 §5.5 heartbeat delivery
+/// (prevents one victim's DMs from exhausting all `MAX_LOCAL_PENDING_DM = 8` shared queue slots).
+pub const MAX_HELD_DMS_PER_PEER: usize = 2;
+
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
 struct PendingReliableDm {
     used: bool,
     via_ble: bool,
     is_recovery_reply: bool,
+    hold_for_heartbeat: bool,
     session_kind: DmSessionKind,
     peer_id: [u8; 8],
     epoch: u16,
@@ -3579,6 +3584,7 @@ impl PendingReliableDm {
             used: false,
             via_ble: false,
             is_recovery_reply: false,
+            hold_for_heartbeat: false,
             session_kind: DmSessionKind::Private,
             peer_id: [0u8; 8],
             epoch: 0,
@@ -3850,6 +3856,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 slot.used = true;
                 slot.via_ble = via_ble;
                 slot.is_recovery_reply = is_recovery_reply;
+                slot.hold_for_heartbeat = false;
                 slot.session_kind = session_kind;
                 slot.peer_id = peer_id;
                 slot.epoch = epoch;
@@ -3865,6 +3872,108 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
             }
         }
         false
+    }
+
+    /// Number of currently heartbeat-held private DMs queued for `peer_id` (`R-07 v2.3 §2`).
+    #[must_use]
+    pub fn held_count_for(&self, peer_id: &[u8; 8]) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| {
+                s.used
+                    && s.hold_for_heartbeat
+                    && s.session_kind == DmSessionKind::Private
+                    && &s.peer_id == peer_id
+            })
+            .count()
+    }
+
+    /// Enqueue an ordinary private `want_ack` DM held for the recipient's next off-home SOS
+    /// heartbeat check-in (`R-07 v2.2 §5.5`, `v2.3 §2`): `attempts_sent = 0`, zero frames aired
+    /// until released, capped at [`MAX_HELD_DMS_PER_PEER`] (`2`) per peer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_held_for_heartbeat(
+        &mut self,
+        peer_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        frame: &[u8],
+        retry_interval_ms: u64,
+    ) -> bool {
+        if frame.is_empty()
+            || frame.len() > LORA_MAX_FRAME_LEN
+            || self.held_count_for(&peer_id) >= MAX_HELD_DMS_PER_PEER
+        {
+            return false;
+        }
+        let target_idx = self.slots.iter().position(|s| !s.used);
+        if let Some(idx) = target_idx {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                slot.used = true;
+                slot.via_ble = false;
+                slot.is_recovery_reply = false;
+                slot.hold_for_heartbeat = true;
+                slot.session_kind = DmSessionKind::Private;
+                slot.peer_id = peer_id;
+                slot.epoch = epoch;
+                slot.seq = seq;
+                slot.attempts_sent = 0;
+                slot.retry_interval_ms = retry_interval_ms.max(500);
+                slot.next_retry_ms = u64::MAX;
+                slot.frame_len = frame.len();
+                if let Some(dst) = slot.frame.get_mut(..frame.len()) {
+                    dst.copy_from_slice(frame);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Release at most ONE heartbeat-held DM for `peer_id` (oldest by `(epoch, seq)`) to send at
+    /// `send_at_ms` (`R-07 v2.2 §5.5` rule 3: one held DM per sender per heartbeat window).
+    pub fn release_one_held_for_heartbeat(&mut self, peer_id: &[u8; 8], send_at_ms: u64) -> bool {
+        let mut best_idx: Option<usize> = None;
+        let mut best_key: (u16, u32) = (u16::MAX, u32::MAX);
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.used
+                && slot.hold_for_heartbeat
+                && slot.session_kind == DmSessionKind::Private
+                && &slot.peer_id == peer_id
+            {
+                let key = (slot.epoch, slot.seq);
+                if best_idx.is_none() || key < best_key {
+                    best_idx = Some(i);
+                    best_key = key;
+                }
+            }
+        }
+        if let Some(idx) = best_idx {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                slot.hold_for_heartbeat = false;
+                slot.next_retry_ms = send_at_ms;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Release ALL heartbeat-held DMs for `peer_id` (on stand-down, `DISTRESS_CANCEL`, or hold
+    /// expiry) so ordinary reliable DM delivery resumes immediately (`R-07 v2.2 §5.5` rule 4).
+    pub fn release_all_held_for_peer(&mut self, peer_id: &[u8; 8], now_ms: u64) -> usize {
+        let mut released = 0usize;
+        for slot in &mut self.slots {
+            if slot.used
+                && slot.hold_for_heartbeat
+                && slot.session_kind == DmSessionKind::Private
+                && &slot.peer_id == peer_id
+            {
+                slot.hold_for_heartbeat = false;
+                slot.next_retry_ms = now_ms;
+                released += 1;
+            }
+        }
+        released
     }
 
     /// Cancel a pending reliable DM ONLY after cryptographic `ACK_RECEIPT` verification succeeds.
@@ -4004,6 +4113,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
     ) -> Option<([u8; 8], bool, bool, DmSessionKind)> {
         for slot in &mut self.slots {
             if slot.used
+                && !slot.hold_for_heartbeat
                 && slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS
                 && now_ms >= slot.next_retry_ms
             {
@@ -4029,20 +4139,23 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         out: &mut [u8],
     ) -> Option<ReliableRetryTx> {
         for slot in &mut self.slots {
-            if !slot.used || now_ms < slot.next_retry_ms {
+            if !slot.used || slot.hold_for_heartbeat || now_ms < slot.next_retry_ms {
                 continue;
             }
             if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
                 continue;
             }
-            let cleared = if slot.via_ble || slot.session_kind.is_any_open_rescue() {
-                false
-            } else {
-                next_hops.record_failure(slot.peer_id)
-            };
+            let is_initial_release = slot.attempts_sent == 0;
+            let cleared =
+                if is_initial_release || slot.via_ble || slot.session_kind.is_any_open_rescue() {
+                    false
+                } else {
+                    next_hops.record_failure(slot.peer_id)
+                };
             slot.attempts_sent = slot.attempts_sent.saturating_add(1);
-            let is_fallback_flood =
-                !slot.via_ble && (cleared || slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS);
+            let is_fallback_flood = !is_initial_release
+                && !slot.via_ble
+                && (cleared || slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS);
             if is_fallback_flood {
                 if let Some(tf) = slot.frame.get_mut(1) {
                     *tf |= TRANSIT_FALLBACK_FLOOD;
@@ -4067,12 +4180,15 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 is_open_rescue: slot.session_kind.is_any_open_rescue(),
                 session_kind: slot.session_kind,
             };
-            // KA-06 / KC-04: 1.5x exponential backoff before final attempt #3 AND retain slot
-            // for one final ACK wait window after attempt #3 so late ACKs cancel cleanly and
-            // `poll_exhausted` fires only if attempt #3 genuinely goes unacknowledged.
-            let next_iv = slot
-                .retry_interval_ms
-                .saturating_add(slot.retry_interval_ms / 2);
+            // KA-06 / KC-04: initial release of a heartbeat-held DM uses base `retry_interval_ms`
+            // before retry #2; subsequent retries apply 1.5x exponential backoff and retain the
+            // slot for one final ACK wait window after attempt #3.
+            let next_iv = if is_initial_release {
+                slot.retry_interval_ms
+            } else {
+                slot.retry_interval_ms
+                    .saturating_add(slot.retry_interval_ms / 2)
+            };
             slot.next_retry_ms = now_ms.saturating_add(next_iv);
             return Some(tx);
         }

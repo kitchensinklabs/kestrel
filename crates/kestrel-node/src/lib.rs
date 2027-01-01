@@ -2356,6 +2356,29 @@ impl<
         self.reliable_dm.poll_exhausted_with_session_kind(now_ms)
     }
 
+    /// Count currently heartbeat-held private DMs queued for `peer_id` (`R-07 v2.3 §2`).
+    #[must_use]
+    pub fn held_dm_count_for(&self, peer_id: &[u8; 8]) -> usize {
+        self.reliable_dm.held_count_for(peer_id)
+    }
+
+    /// Release at most ONE heartbeat-held DM for `peer_id` to transmit at `send_at_ms`
+    /// (`R-07 v2.2 §5.5` rule 3: one held DM per sender per heartbeat window).
+    pub fn release_one_held_dm_for_heartbeat(
+        &mut self,
+        peer_id: &[u8; 8],
+        send_at_ms: u64,
+    ) -> bool {
+        self.reliable_dm
+            .release_one_held_for_heartbeat(peer_id, send_at_ms)
+    }
+
+    /// Release ALL heartbeat-held DMs for `peer_id` (on stand-down, `DISTRESS_CANCEL`, or hold
+    /// expiry) so ordinary reliable DM delivery resumes immediately (`R-07 v2.2 §5.5` rule 4).
+    pub fn release_all_held_dms_for_peer(&mut self, peer_id: &[u8; 8], now_ms: u64) -> usize {
+        self.reliable_dm.release_all_held_for_peer(peer_id, now_ms)
+    }
+
     /// Quietly cancel any pending reliable `SenderKeyReq` reply slot for `peer_id` when local
     /// reply airtime limits refuse its retry (prevents false `unacked_reply` marking).
     pub fn cancel_reliable_recovery_reply(&mut self, peer_id: &[u8; 8]) {
@@ -3666,6 +3689,86 @@ impl<
             DmTrafficKind::SosRescueInitiator,
             out,
         )
+    }
+
+    /// Encrypt and hold an ordinary `Private` LoRa DM (`want_ack = true`) for an off-home SOS
+    /// victim's next heartbeat check-in (`R-07 v2.2 §5.5`, `v2.3 §1–2`).
+    ///
+    /// Enters `ReliableDmQueue` with `attempts_sent = 0` (zero bytes aired until released by a
+    /// verified heartbeat, stand-down, `DISTRESS_CANCEL`, or hold expiry). Fails closed with
+    /// `NodeError::TableFull` once `MAX_HELD_DMS_PER_PEER` (`2`) slots are already held for
+    /// `peer_id` (before advancing ratchet/seq) so one victim cannot starve other peers.
+    pub fn send_dm_held_for_heartbeat(
+        &mut self,
+        peer_id: [u8; 8],
+        payload_cbor: &[u8],
+        hop_start: u8,
+        now_ms: u64,
+        out: &mut [u8],
+    ) -> Result<usize, NodeError> {
+        if now_ms == 0 {
+            return Err(NodeError::InvalidInput);
+        }
+        if !self.lora_tx_enabled {
+            return Err(NodeError::DutyCycleExceeded);
+        }
+        if self.reliable_dm.is_full()
+            || self.reliable_dm.held_count_for(&peer_id)
+                >= kestrel_core::routing::MAX_HELD_DMS_PER_PEER
+        {
+            self.security_counters.table_full_drops =
+                self.security_counters.table_full_drops.saturating_add(1);
+            return Err(NodeError::TableFull);
+        }
+        // Verify an established Private session exists BEFORE allocating a wire seq.
+        if !self
+            .sessions
+            .iter()
+            .flatten()
+            .any(|st| st.peer_id == peer_id && st.session_kind == DmSessionKind::Private)
+        {
+            return Err(NodeError::NotFound);
+        }
+        let epoch = self.epoch;
+        let seq = self.alloc_seq()?;
+        let learned_nh = self.next_hops.lookup(peer_id, now_ms);
+        let st = self
+            .sessions
+            .iter_mut()
+            .flatten()
+            .find(|st| st.peer_id == peer_id && st.session_kind == DmSessionKind::Private)
+            .ok_or(NodeError::NotFound)?;
+        let n = st
+            .active
+            .encrypt_dm(epoch, seq, payload_cbor, hop_start, true, false, None, out)
+            .map_err(NodeError::Crypto)?;
+        st.exchanged_dm = true;
+        st.local_engaged = true;
+        st.last_activity_ms = now_ms;
+        st.user_dm_activity_ms = now_ms;
+        if let Some(nh) = learned_nh {
+            if let Some(nh_slice) = out.get_mut(2..4) {
+                nh_slice.copy_from_slice(&nh.to_le_bytes());
+            }
+        }
+        if let Some(frame) = out.get(..n) {
+            self.record_outbound(epoch, seq, frame);
+            let jitter =
+                (u64::from(seq).wrapping_mul(197) ^ u64::from(peer_id[7]).wrapping_mul(31)) % 600;
+            let airtime_ms = u64::from(self.estimate_airtime_ms(n));
+            let retry_ms = 2_200u64
+                .saturating_add(airtime_ms.saturating_mul(2))
+                .saturating_add(jitter);
+            if !self
+                .reliable_dm
+                .track_held_for_heartbeat(peer_id, epoch, seq, frame, retry_ms)
+            {
+                self.security_counters.table_full_drops =
+                    self.security_counters.table_full_drops.saturating_add(1);
+                return Err(NodeError::TableFull);
+            }
+        }
+        Ok(n)
     }
 
     #[allow(

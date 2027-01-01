@@ -33,6 +33,8 @@ pub const APP_PORT_FILE_CHUNK: u64 = 5;
 pub const APP_PORT_GATEWAY_ENVELOPE: u64 = 6;
 /// Core application port: DM-only `GatewayControl` (`RFC-0006 §4.4`).
 pub const APP_PORT_GATEWAY_CONTROL: u64 = 7;
+/// Core application port: Mode A SOS group notice / heartbeat / stand-down (`R-07 v2.1–v2.3`).
+pub const APP_PORT_SOS_GROUP_NOTICE: u64 = 8;
 
 /// Cryptographic and authentication error codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
