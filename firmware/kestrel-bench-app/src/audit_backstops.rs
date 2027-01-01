@@ -23832,3 +23832,416 @@ fn paired_phone_sos_unsaved_cancel_with_failing_store_reports_can_save_zero_and_
         "after an unsaved cancel, rebooting from the same store MUST resume the active SOS"
     );
 }
+
+#[test]
+fn dm_handshake_option_b_protects_friends_and_rescuers_from_full_length_junk() {
+    use kestrel_core::noise::{NoiseHandshake, NOISE_IK_MSG1_MIN_LEN, OPEN_RESCUE_MSG1_LEN};
+    use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
+
+    let build_full_junk_msg1 =
+        |src_id: [u8; 8], dst_tag: [u8; 4], seq: u32, body_len: usize| -> Vec<u8> {
+            let mut frame = std::vec![0u8; HEADER_LEN + 1 + body_len];
+            let hdr = FrameHeader {
+                frame_type: FrameType::DmHandshake,
+                hop_limit: 3,
+                hop_start: 3,
+                is_broadcast: false,
+                want_ack: false,
+                ok_to_bridge: false,
+                transit_flags: 0,
+                next_hop: 0,
+                relay_id: 0,
+                qos_class: 0,
+                src_id,
+                dst_tag,
+                epoch: 1,
+                seq,
+            };
+            hdr.encode(&mut frame[..HEADER_LEN]).unwrap();
+            frame[HEADER_LEN] = HS_STAGE_MSG1;
+            // Non-low-order ephemeral public key bytes so low-order filter doesn't mask the test.
+            for (i, b) in frame[HEADER_LEN + 1..].iter_mut().enumerate() {
+                *b = 0x31u8
+                    .wrapping_add((i as u8).wrapping_mul(7))
+                    .wrapping_add(seq as u8);
+            }
+            frame
+        };
+
+    let build_valid_dm_msg1 = |init: &BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                               resp: &BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                               seq: u32,
+                               eph: [u8; 32]|
+     -> Vec<u8> {
+        let r_nid = *resp.node.identity().node_id();
+        let i_nid = *init.node.identity().node_id();
+        let r_tag = [r_nid[0], r_nid[1], r_nid[2], r_nid[3]];
+        let mut hs = NoiseHandshake::new(
+            init.node.identity(),
+            r_nid,
+            *resp.node.identity().ed_pub(),
+            *resp.node.identity().x_pub(),
+            true,
+            eph,
+            None,
+        )
+        .unwrap();
+        let mut out = [0u8; LORA_MAX_FRAME_LEN];
+        let hdr = FrameHeader {
+            frame_type: FrameType::DmHandshake,
+            hop_limit: 3,
+            hop_start: 3,
+            is_broadcast: false,
+            want_ack: false,
+            ok_to_bridge: false,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            qos_class: 0,
+            src_id: i_nid,
+            dst_tag: r_tag,
+            epoch: 1,
+            seq,
+        };
+        hdr.encode(&mut out).unwrap();
+        out[HEADER_LEN] = HS_STAGE_MSG1;
+        let imm = out[6..HEADER_LEN].to_vec();
+        let m1_len = hs
+            .write_msg1_bound(&imm, &[], &mut out[HEADER_LEN + 1..])
+            .unwrap();
+        assert_eq!(m1_len, NOISE_IK_MSG1_MIN_LEN);
+        out[..HEADER_LEN + 1 + m1_len].to_vec()
+    };
+
+    let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD1; 32]);
+    let (mut friend_a, fa_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD2; 32]);
+    let (mut friend_b, fb_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD3; 32]);
+    let (mut observed_peer, ob_sh) =
+        boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD4; 32]);
+    let (mut rescuer, res_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD5; 32]);
+    for (app, sh) in [
+        (&mut victim, &v_sh),
+        (&mut friend_a, &fa_sh),
+        (&mut friend_b, &fb_sh),
+        (&mut observed_peer, &ob_sh),
+        (&mut rescuer, &res_sh),
+    ] {
+        sh.now.set(5_000);
+        app.poll();
+        let _ = take_tx(sh);
+    }
+
+    // Activate SOS on victim so BOTH regular DM and open-rescue DM paths are live simultaneously.
+    assert!(victim.arm_sos_countdown(false, 6_000));
+    v_sh.now.set(17_000);
+    victim.poll();
+    let _ = take_tx(&v_sh);
+    assert!(victim.open_sos().is_distress_active());
+
+    let v_nid = *victim.node.identity().node_id();
+    let v_tag = [v_nid[0], v_nid[1], v_nid[2], v_nid[3]];
+    let v_open_id = *victim.open_identity.as_ref().unwrap().open_src_id();
+    let v_open_tag = [v_open_id[0], v_open_id[1], v_open_id[2], v_open_id[3]];
+    let v_open_ed = *victim.open_identity.as_ref().unwrap().open_pub();
+    let v_open_x = *victim.open_identity.as_ref().unwrap().open_x25519();
+    let inc_id = victim.open_sos().persisted_state().incident_id;
+
+    let fa_nid = *friend_a.node.identity().node_id();
+    let fb_nid = *friend_b.node.identity().node_id();
+    let ob_nid = *observed_peer.node.identity().node_id();
+    let _ = victim.node.keystore_mut().pin_peer(
+        fa_nid,
+        *friend_a.node.identity().ed_pub(),
+        *friend_a.node.identity().x_pub(),
+    );
+    let _ = victim.node.keystore_mut().pin_peer(
+        fb_nid,
+        *friend_b.node.identity().ed_pub(),
+        *friend_b.node.identity().x_pub(),
+    );
+    let _ = victim.node.keystore_mut().restore_observed(
+        ob_nid,
+        *observed_peer.node.identity().ed_pub(),
+        *observed_peer.node.identity().x_pub(),
+        1,
+        1,
+    );
+
+    // Build honest rescuer 219 B open-rescue Msg1.
+    let mut r_hs = NoiseHandshake::new_open_rescue_initiator(
+        rescuer.node.identity(),
+        v_open_id,
+        inc_id,
+        v_open_ed,
+        v_open_x,
+        [0x66; 32],
+    )
+    .unwrap();
+    let mut valid_rescue_m1 = [0u8; LORA_MAX_FRAME_LEN];
+    let r_hdr = FrameHeader {
+        frame_type: FrameType::DmHandshake,
+        hop_limit: 3,
+        hop_start: 3,
+        is_broadcast: false,
+        want_ack: false,
+        ok_to_bridge: false,
+        transit_flags: 0,
+        next_hop: 0,
+        relay_id: 0,
+        qos_class: 0,
+        src_id: *rescuer.node.identity().node_id(),
+        dst_tag: v_open_tag,
+        epoch: 1,
+        seq: 1,
+    };
+    r_hdr.encode(&mut valid_rescue_m1).unwrap();
+    valid_rescue_m1[HEADER_LEN] = HS_STAGE_MSG1;
+    let r_imm = valid_rescue_m1[6..HEADER_LEN].to_vec();
+    let r_m1_len = r_hs
+        .write_open_rescue_msg1_bound(
+            rescuer.node.identity(),
+            &r_imm,
+            &mut valid_rescue_m1[HEADER_LEN + 1..],
+        )
+        .unwrap();
+    assert_eq!(r_m1_len, OPEN_RESCUE_MSG1_LEN);
+    let valid_rescue_frame = valid_rescue_m1[..HEADER_LEN + 1 + r_m1_len].to_vec();
+
+    // 1. Flood 6 x 123 B unknown-src_id junk + 6 x 123 B observed-peer junk + 10 x 123 B
+    //    forged junk spoofing pinned Friend A's exact src_id in the SAME 500 ms window!
+    v_sh.out.borrow_mut().clear();
+    let _ = take_tx(&v_sh);
+    for idx in 0..6u32 {
+        let unk = build_full_junk_msg1(
+            [0xE1, idx as u8, 0, 0, 0, 0, 0, 1],
+            v_tag,
+            idx + 1,
+            NOISE_IK_MSG1_MIN_LEN,
+        );
+        *v_sh.rx.borrow_mut() = unk;
+        v_sh.irq.set(0x0002);
+        v_sh.dio1.set(true);
+        v_sh.now.set(30_000 + u64::from(idx) * 20);
+        victim.poll();
+    }
+    for idx in 0..6u32 {
+        let obs = build_full_junk_msg1(ob_nid, v_tag, idx + 1, NOISE_IK_MSG1_MIN_LEN);
+        *v_sh.rx.borrow_mut() = obs;
+        v_sh.irq.set(0x0002);
+        v_sh.dio1.set(true);
+        v_sh.now.set(30_150 + u64::from(idx) * 20);
+        victim.poll();
+    }
+    for idx in 0..10u32 {
+        let spoof_a = build_full_junk_msg1(fa_nid, v_tag, idx + 1, NOISE_IK_MSG1_MIN_LEN);
+        *v_sh.rx.borrow_mut() = spoof_a;
+        v_sh.irq.set(0x0002);
+        v_sh.dio1.set(true);
+        v_sh.now.set(30_300 + u64::from(idx) * 15);
+        victim.poll();
+    }
+    // Privacy invariant (Q3): ALL failed junk Msg1s (unknown, observed, AND pinned src_id)
+    // MUST emit ZERO non-SOS TX frames (no NACK, no Msg2, no relay)!
+    let non_open_junk_tx: Vec<_> = take_tx(&v_sh)
+        .into_iter()
+        .filter(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN).map_or(true, |h| {
+                h.frame_type != FrameType::Open && h.frame_type != FrameType::BeaconIdentity
+            })
+        })
+        .collect();
+    assert!(
+        non_open_junk_tx.is_empty(),
+        "failed Msg1 from pinned/observed/unknown src_id MUST emit zero DM/relay TX, got {} frame(s): {:?}",
+        non_open_junk_tx.len(),
+        non_open_junk_tx
+            .iter()
+            .map(|f| FrameHeader::decode(f, LORA_MAX_FRAME_LEN).map(|h| (h.frame_type, h.src_id, h.dst_tag)))
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Immediately in the SAME 1 s window (t = 30_500): pinned Friend B's valid 123 B Msg1
+    //    AND honest rescuer's valid 219 B open-rescue Msg1 MUST BOTH SUCCEED!
+    v_sh.out.borrow_mut().clear();
+    let valid_fb = build_valid_dm_msg1(&friend_b, &victim, 1, [0x77; 32]);
+    *v_sh.rx.borrow_mut() = valid_fb;
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(30_500);
+    victim.poll();
+    let fb_log = v_sh.out.borrow().clone();
+    assert!(
+        !fb_log.contains("HandshakeRateLimit"),
+        "pinned Friend B MUST NOT be starved by unknown/observed/Friend-A-spoof 123 B flood, got: {fb_log}"
+    );
+    assert!(
+        victim.node.has_dm_session(&fb_nid),
+        "pinned Friend B MUST establish DM session under flood, got: {fb_log}"
+    );
+
+    v_sh.out.borrow_mut().clear();
+    *v_sh.rx.borrow_mut() = valid_rescue_frame;
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(30_520);
+    victim.poll();
+    let res_log = v_sh.out.borrow().clone();
+    assert!(
+        !res_log.contains("HandshakeRateLimit"),
+        "honest SOS rescuer MUST NOT be starved by regular DM 123 B flood, got: {res_log}"
+    );
+    assert!(
+        res_log.contains("[KESTREL OPEN_RESCUE_LINK] role=responder"),
+        "honest SOS rescuer MUST complete rescue handshake under flood, got: {res_log}"
+    );
+
+    // 3. Low-battery throttling (< 20%): pinned regular-DM check lane drops from 16/s (burst 4,
+    //    per-slot 8/s) to 4/s (burst 2, per-slot 2/s), while open-rescue stays at 8/s (burst 4)!
+    {
+        let (mut lb, lb_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD6; 32]);
+        let (mut fa, fa_sh2) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD7; 32]);
+        lb_sh.now.set(5_000);
+        lb.poll();
+        fa_sh2.now.set(5_000);
+        fa.poll();
+        let _ = take_tx(&lb_sh);
+
+        let lb_nid = *lb.node.identity().node_id();
+        let lb_tag = [lb_nid[0], lb_nid[1], lb_nid[2], lb_nid[3]];
+        let fa_nid2 = *fa.node.identity().node_id();
+        let _ = lb.node.keystore_mut().pin_peer(
+            fa_nid2,
+            *fa.node.identity().ed_pub(),
+            *fa.node.identity().x_pub(),
+        );
+
+        // Normal battery (50%): burst 4 rapid forged pinned frames all reach AEAD (0 rate-limited).
+        lb.set_local_battery_pct(50);
+        lb_sh.out.borrow_mut().clear();
+        for idx in 0..4u32 {
+            let f = build_full_junk_msg1(fa_nid2, lb_tag, idx + 1, NOISE_IK_MSG1_MIN_LEN);
+            *lb_sh.rx.borrow_mut() = f;
+            lb_sh.irq.set(0x0002);
+            lb_sh.dio1.set(true);
+            lb_sh.now.set(40_000 + u64::from(idx));
+            lb.poll();
+        }
+        let normal_log = lb_sh.out.borrow().clone();
+        assert!(
+            !normal_log.contains("HandshakeRateLimit"),
+            "normal battery (50%) pinned burst=4 MUST admit 4 rapid checks, got: {normal_log}"
+        );
+
+        // Drop below 20% (19%): after 1 s quiet window, pinned burst clamps to 2 -> 3rd rapid
+        // frame at +2 ms MUST hit HandshakeRateLimit (saving outdoor battery under flood).
+        lb.set_local_battery_pct(19);
+        lb_sh.out.borrow_mut().clear();
+        for idx in 0..3u32 {
+            let f = build_full_junk_msg1(fa_nid2, lb_tag, idx + 100, NOISE_IK_MSG1_MIN_LEN);
+            *lb_sh.rx.borrow_mut() = f;
+            lb_sh.irq.set(0x0002);
+            lb_sh.dio1.set(true);
+            lb_sh.now.set(42_000 + u64::from(idx));
+            lb.poll();
+        }
+        let low_log = lb_sh.out.borrow().clone();
+        assert!(
+            low_log.contains("HandshakeRateLimit"),
+            "low battery (<20%) pinned lane MUST throttle 3rd rapid check, got: {low_log}"
+        );
+
+        // Even at 19% battery, open-rescue stays unthrottled at 8/s (burst 4): 4 rapid 219 B
+        // checks all reach AEAD with 0 HandshakeRateLimit drops!
+        assert!(lb.arm_sos_countdown(false, 43_000));
+        lb_sh.now.set(54_000);
+        lb.poll();
+        let _ = take_tx(&lb_sh);
+        let lb_open_id = *lb.open_identity.as_ref().unwrap().open_src_id();
+        let lb_open_tag = [lb_open_id[0], lb_open_id[1], lb_open_id[2], lb_open_id[3]];
+        lb_sh.out.borrow_mut().clear();
+        for idx in 0..4u32 {
+            let f = build_full_junk_msg1(
+                [0xC0, idx as u8, 0, 0, 0, 0, 0, 1],
+                lb_open_tag,
+                idx + 1,
+                OPEN_RESCUE_MSG1_LEN,
+            );
+            *lb_sh.rx.borrow_mut() = f;
+            lb_sh.irq.set(0x0002);
+            lb_sh.dio1.set(true);
+            lb_sh.now.set(55_000 + u64::from(idx));
+            lb.poll();
+        }
+        let res_low_log = lb_sh.out.borrow().clone();
+        assert!(
+            !res_low_log.contains("HandshakeRateLimit"),
+            "open-rescue lane MUST stay at 8/s (burst 4) even below 20% battery, got: {res_low_log}"
+        );
+    }
+
+    // 4. Privacy test (claude Q3): failed Msg1 from a pinned src_id vs an unknown src_id MUST
+    //    produce bit-for-bit identical on-air TX (ZERO LoRa TX and ZERO BLE TX) — nothing on the
+    //    air reveals whether a sender is in the device's keystore.
+    {
+        let (mut node, n_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD8; 32]);
+        let (mut pinned, p_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD9; 32]);
+        n_sh.now.set(5_000);
+        node.poll();
+        p_sh.now.set(5_000);
+        pinned.poll();
+        let _ = take_tx(&n_sh);
+
+        let n_nid = *node.node.identity().node_id();
+        let n_tag = [n_nid[0], n_nid[1], n_nid[2], n_nid[3]];
+        let p_nid = *pinned.node.identity().node_id();
+        let _ = node.node.keystore_mut().pin_peer(
+            p_nid,
+            *pinned.node.identity().ed_pub(),
+            *pinned.node.identity().x_pub(),
+        );
+
+        // Quiet window right after boot beacon (`t = 5_100` / `5_200`, far from next periodic beacon).
+        let mut ble_buf = [0u8; 320];
+        while node.pop_ble_tx_frame(&mut ble_buf).is_some() {}
+
+        let pinned_junk = build_full_junk_msg1(p_nid, n_tag, 1, NOISE_IK_MSG1_MIN_LEN);
+        *n_sh.rx.borrow_mut() = pinned_junk;
+        n_sh.irq.set(0x0002);
+        n_sh.dio1.set(true);
+        n_sh.now.set(5_100);
+        node.poll();
+        let pinned_lora_tx = take_tx(&n_sh);
+        let pinned_ble_tx = node.pop_ble_tx_frame(&mut ble_buf);
+        let pinned_queued_tx = node.tx_queue.iter().filter(|s| s.used).count();
+
+        let unknown_junk = build_full_junk_msg1(
+            [0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4],
+            n_tag,
+            1,
+            NOISE_IK_MSG1_MIN_LEN,
+        );
+        *n_sh.rx.borrow_mut() = unknown_junk;
+        n_sh.irq.set(0x0002);
+        n_sh.dio1.set(true);
+        n_sh.now.set(5_200);
+        node.poll();
+        let unknown_lora_tx = take_tx(&n_sh);
+        let unknown_ble_tx = node.pop_ble_tx_frame(&mut ble_buf);
+        let unknown_queued_tx = node.tx_queue.iter().filter(|s| s.used).count();
+
+        assert!(
+            pinned_lora_tx.is_empty() && unknown_lora_tx.is_empty(),
+            "failed Msg1 from pinned ({}) vs unknown ({}) src_id MUST emit zero LoRa TX",
+            pinned_lora_tx.len(),
+            unknown_lora_tx.len()
+        );
+        assert!(
+            pinned_ble_tx.is_none() && unknown_ble_tx.is_none(),
+            "failed Msg1 from pinned ({pinned_ble_tx:?}) vs unknown ({unknown_ble_tx:?}) src_id MUST emit zero BLE TX"
+        );
+        assert_eq!(pinned_queued_tx, 0);
+        assert_eq!(unknown_queued_tx, 0);
+        assert_eq!(pinned_lora_tx, unknown_lora_tx);
+        assert_eq!(pinned_ble_tx, unknown_ble_tx);
+    }
+}

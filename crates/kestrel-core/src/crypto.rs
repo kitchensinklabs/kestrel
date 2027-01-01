@@ -1246,15 +1246,24 @@ impl<const MAX_PINNED: usize, const MAX_OBSERVED: usize> KeyStore<MAX_PINNED, MA
     /// Look up a peer in either `Pinned` or `Observed`.
     #[must_use]
     pub fn get(&self, node_id: &[u8; 8]) -> Option<&PeerRecord> {
-        for slot in self.pinned.iter().flatten() {
-            if slot.node_id == *node_id {
-                return Some(slot);
+        self.get_with_pinned_slot(node_id).map(|(rec, _)| rec)
+    }
+
+    /// Look up a peer and return `(record, Some(pinned_slot_idx))` when explicitly pinned, or
+    /// `(record, None)` when present only in the LRU `Observed` table.
+    #[must_use]
+    pub fn get_with_pinned_slot(&self, node_id: &[u8; 8]) -> Option<(&PeerRecord, Option<usize>)> {
+        for (idx, slot) in self.pinned.iter().enumerate() {
+            if let Some(rec) = slot {
+                if rec.node_id == *node_id {
+                    return Some((rec, Some(idx)));
+                }
             }
         }
         for i in 0..self.observed_len {
             if let Some(Some(rec)) = self.observed.get(i) {
                 if rec.node_id == *node_id {
-                    return Some(rec);
+                    return Some((rec, None));
                 }
             }
         }

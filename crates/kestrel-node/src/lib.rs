@@ -26,7 +26,7 @@ use kestrel_core::replay::{ReplayVerdict, ReplayWindow};
 pub use kestrel_core::routing::DmSessionKind;
 use kestrel_core::routing::{
     compute_ack_hop_budget, csma_rebroadcast_window, lora_airtime_ms, should_emit_error_or_ack,
-    ChannelOccupancyMeter, DutyCycleTracker, HandshakeRateLimiter, Ka25Decision, Ka25Gate,
+    ChannelOccupancyMeter, DutyCycleTracker, HandshakeAdmissionLimiter, Ka25Decision, Ka25Gate,
     LastHopEvidence, NeighborOutcome, NeighborRole, NeighborTable, NextHopTable, NodeRole,
     OpaqueRelayLimiter, RelayGrant, RelaySeenRing, ReliableDmQueue, ReliableRetryTx, SlotWindow,
     WatermarkStore, DEFAULT_LAST_HOP_EVIDENCE_CAP, KA25_WINDOW_MS, MAX_LOCAL_PENDING_DM,
@@ -515,7 +515,7 @@ pub struct KestrelNode<
     opaque_limiter: OpaqueRelayLimiter<MAX_OPAQUE>,
     group_relay_limiter: OpaqueRelayLimiter<DEFAULT_MAX_GROUP_RELAY_SOURCES>,
     beacon_relay_limiter: OpaqueRelayLimiter<DEFAULT_MAX_BEACON_RELAY_SOURCES>,
-    hs_limiter: HandshakeRateLimiter<MAX_PEERS>,
+    hs_limiter: HandshakeAdmissionLimiter<MAX_PEERS>,
     outbound: [OutboundEcho; 32],
     outbound_cursor: usize,
     sessions: [Option<SessionSlot>; MAX_SESSIONS],
@@ -678,7 +678,7 @@ impl<
             opaque_limiter: const { OpaqueRelayLimiter::new(0, 0, 0) },
             group_relay_limiter: const { OpaqueRelayLimiter::new(0, 0, 0) },
             beacon_relay_limiter: const { OpaqueRelayLimiter::new(0, 0, 0) },
-            hs_limiter: const { HandshakeRateLimiter::new_zeroed() },
+            hs_limiter: const { HandshakeAdmissionLimiter::new_zeroed() },
             outbound: const { [OutboundEcho::empty(); 32] },
             outbound_cursor: 0,
             sessions: const { [const { None }; MAX_SESSIONS] },
@@ -2231,16 +2231,35 @@ impl<
         self.next_hops.active_count(now_ms)
     }
 
-    /// RFC-0003 §3.1 `DM_HANDSHAKE` X25519 DoS rate-limit gate.
-    pub fn allow_handshake(&mut self, src_id: [u8; 8], now_ms: u64) -> bool {
-        let is_known = self.keystore.get(&src_id).is_some();
-        self.hs_limiter.allow(src_id, is_known, now_ms)
+    /// Toggle low-battery handshake check throttling (`< 20%` or `battery_critical`).
+    pub fn set_handshake_low_battery(&mut self, low: bool) {
+        self.hs_limiter.set_low_battery(low);
     }
 
-    /// Global unknown-source X25519 DoS ceiling for RFC-0003 §6.4 (`R-01`) `open_x25519` rescue
-    /// handshakes before AEAD verification (never consumes a per-source bucket pre-auth).
-    pub fn allow_open_rescue_global_handshake(&mut self, now_ms: u64) -> bool {
-        self.hs_limiter.allow_global_unknown(now_ms)
+    /// Pre-AEAD single-DH admission check for a known-peer regular `DM_HANDSHAKE` Msg1.
+    pub fn allow_dm_handshake_check(
+        &mut self,
+        pinned_slot: Option<usize>,
+        ble_slot: Option<usize>,
+        now_ms: u64,
+    ) -> bool {
+        self.hs_limiter
+            .allow_dm_check(pinned_slot, ble_slot, now_ms)
+    }
+
+    /// Post-AEAD accepted regular `DM_HANDSHAKE` Msg2 TX cap (`4/s` global, `RFC-0003 §3.1`).
+    pub fn allow_dm_handshake_accept(&mut self, now_ms: u64) -> bool {
+        self.hs_limiter.allow_dm_accept(now_ms)
+    }
+
+    /// Dedicated pre-AEAD single-DH admission check for RFC-0003 §6.4 (`R-01`) `open_x25519`
+    /// post-SOS rescue Msg1 (isolated from regular DM lanes and never low-battery throttled).
+    pub fn allow_open_rescue_handshake_check(
+        &mut self,
+        ble_slot: Option<usize>,
+        now_ms: u64,
+    ) -> bool {
+        self.hs_limiter.allow_rescue_check(ble_slot, now_ms)
     }
 
     /// Configure the active unlinkable `(open_src_id, open_epoch)` for RFC-0003 §6.4 (`R-01`)

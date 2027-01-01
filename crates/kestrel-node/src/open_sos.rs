@@ -2653,6 +2653,12 @@ impl OpenSosEngine {
         self.battery_critical = critical;
     }
 
+    /// Whether battery-critical / last-gasp mode is currently active.
+    #[must_use]
+    pub const fn is_battery_critical(&self) -> bool {
+        self.battery_critical
+    }
+
     /// Current elapsed seconds since incident activation (persisted base + uptime since boot/activate).
     #[must_use]
     pub const fn current_secs_since_activation(&self, now_ms: u64) -> u32 {
