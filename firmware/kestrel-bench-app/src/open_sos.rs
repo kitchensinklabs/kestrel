@@ -814,10 +814,17 @@ impl<const N: usize> OpenInboxRing<N> {
                     && slot.open_ed_pub == ed_pub
                     && slot.incident_id == incident_id
                 {
-                    if has_inc_order
-                        && ((slot.open_epoch, slot.open_seq) == (0, 0)
-                            || (inc_epoch, inc_seq) > (slot.open_epoch, slot.open_seq))
-                    {
+                    // a6 v4 (`@duet` 1798772807522): only a strictly higher `(open_epoch, open_seq)`
+                    // counts as "heard" for both staleness time (`rx_ms`) and direct reception
+                    // count (`direct_rx_count`), direct or relayed.
+                    let seq_advanced = !has_inc_order
+                        || (slot.open_epoch, slot.open_seq) == (0, 0)
+                        || (inc_epoch, inc_seq) > (slot.open_epoch, slot.open_seq);
+                    if !seq_advanced {
+                        report.alarm_active = false;
+                        return report;
+                    }
+                    if has_inc_order {
                         slot.open_epoch = inc_epoch;
                         slot.open_seq = inc_seq;
                     }
@@ -922,9 +929,11 @@ impl<const N: usize> OpenInboxRing<N> {
                 if let Some(idx) = cancelled_reuse {
                     unordered_reuse_idx = Some(idx);
                 } else if same_peer_has_protected || same_peer_unprot_count >= 2 {
-                    // Replace the least-live unprotected slot (`direct_rx_count`, tiebreak oldest
-                    // `rx_ms`) so a real call still actively beaconing is never pushed out.
-                    let mut best: Option<(usize, u8, u64)> = None;
+                    // a6 v4 (`@duet` 1798772807522 & 1798772894022, `@duet-two` 1798772875648):
+                    // Replace the unprotected slot that has not moved forward for longest (smallest
+                    // `rx_ms`, which only advances on strictly higher `(open_epoch, open_seq)`),
+                    // treating direct and relayed calls equally.
+                    let mut best: Option<(usize, u64)> = None;
                     for (idx, slot) in self.slots.iter().enumerate() {
                         if slot.used
                             && slot.kind == OPEN_KIND_DISTRESS
@@ -933,14 +942,12 @@ impl<const N: usize> OpenInboxRing<N> {
                             && slot.open_ed_pub == ed_pub
                             && slot.incident_id != incident_id
                             && !slot.rescue_state.is_protected()
+                            && best.is_none_or(|(_, rx)| slot.rx_ms < rx)
                         {
-                            let key = (slot.direct_rx_count, slot.rx_ms);
-                            if best.is_none_or(|(_, dc, rx)| key < (dc, rx)) {
-                                best = Some((idx, slot.direct_rx_count, slot.rx_ms));
-                            }
+                            best = Some((idx, slot.rx_ms));
                         }
                     }
-                    unordered_reuse_idx = best.map(|(idx, _, _)| idx);
+                    unordered_reuse_idx = best.map(|(idx, _)| idx);
                 }
             }
         }
