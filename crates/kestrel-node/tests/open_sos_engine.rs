@@ -6394,6 +6394,213 @@ fn honest_cancel_state_keeps_active_on_disk_on_write_error_or_faulted_durability
     assert_eq!(st4.writes, writes_before);
 }
 
+/// Feed one Open frame to a receiver 1.1 s after the previous one (clear of the verify limiter).
+fn feed_open(rx: &mut OpenSosEngine, frame: &[u8], t: &mut u64) -> OpenRxOutcome {
+    *t += 1_100;
+    rx.on_rx_open_frame(
+        frame,
+        LORA_MAX_FRAME_LEN,
+        *t,
+        NodeRole::Client,
+        &[0x99; 8],
+        true,
+    )
+}
+
+/// Deep review a4-2: once a receiver has verified a cancel, a replay of one of that incident's
+/// older DISTRESS frames MUST NOT re-raise it, even after cheap throwaway-key DISTRESS frames
+/// (PoW floor 0) have pushed the old frame out of the 64-entry seen ring and 32-entry dedup.
+#[test]
+fn deep_review_a4_2_replayed_distress_does_not_reraise_a_cancelled_sos() {
+    let victim = derive_id(0x41, 0);
+    let inc = [0x11; 8];
+    let d10 = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        10,
+        7,
+        inc,
+        5,
+        None,
+        None,
+        "",
+    );
+    let c20 = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS_CANCEL,
+        1,
+        20,
+        7,
+        inc,
+        6,
+        None,
+        None,
+        "",
+    );
+    let mut rx = OpenSosEngine::new();
+    let mut t = 1_000u64;
+    assert!(matches!(
+        feed_open(&mut rx, &d10, &mut t),
+        OpenRxOutcome::Verified { .. }
+    ));
+    assert!(matches!(
+        feed_open(&mut rx, &c20, &mut t),
+        OpenRxOutcome::Verified { .. }
+    ));
+    for g in 0..100u32 {
+        let junk_inc = [0x30, (g >> 8) as u8, g as u8, 1, 1, 1, 1, 1];
+        let junk = build_simple_frame(
+            &derive_id(0x60, g),
+            OPEN_KIND_DISTRESS,
+            1,
+            1,
+            7,
+            junk_inc,
+            1,
+            None,
+            None,
+            "",
+        );
+        let _ = feed_open(&mut rx, &junk, &mut t);
+    }
+    let replay = feed_open(&mut rx, &d10, &mut t);
+    assert!(
+        !matches!(replay, OpenRxOutcome::Verified { .. }),
+        "a4-2: a replayed pre-cancel DISTRESS MUST NOT re-raise the cancelled SOS (got {replay:?})"
+    );
+}
+
+/// Deep review a4-2: the cancel marks survive a restart (saved and restored by the board), and
+/// they never block the same incident resumed under a newer epoch, or a brand-new incident.
+#[test]
+fn deep_review_a4_2_cancel_marks_survive_restart_and_spare_new_or_resumed_sos() {
+    let victim = derive_id(0x42, 0);
+    let inc = [0x12; 8];
+    let d10 = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        10,
+        7,
+        inc,
+        5,
+        None,
+        None,
+        "",
+    );
+    let c20 = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS_CANCEL,
+        1,
+        20,
+        7,
+        inc,
+        6,
+        None,
+        None,
+        "",
+    );
+    let mut before = OpenSosEngine::new();
+    let mut t = 1_000u64;
+    assert!(matches!(
+        feed_open(&mut before, &d10, &mut t),
+        OpenRxOutcome::Verified { .. }
+    ));
+    assert!(matches!(
+        feed_open(&mut before, &c20, &mut t),
+        OpenRxOutcome::Verified { .. }
+    ));
+    assert!(
+        before.cancel_marks_dirty(),
+        "a verified cancel is owed a save"
+    );
+    let mut saved = [0u8; kestrel_node::open_sos::OPEN_CANCEL_MARKS_ENCODED_LEN];
+    let n = before.encode_cancel_marks(&mut saved);
+
+    // Restart: empty rings, marks restored from what the board saved.
+    let mut after = OpenSosEngine::new();
+    after.restore_cancel_marks(&saved[..n]);
+    assert_eq!(
+        feed_open(&mut after, &d10, &mut t),
+        OpenRxOutcome::Dropped(OpenDropReason::CancelledIncident),
+        "a4-2: after a restart the old frame is still refused"
+    );
+    let resumed = build_simple_frame(&victim, OPEN_KIND_DISTRESS, 2, 1, 7, inc, 9, None, None, "");
+    assert!(
+        matches!(
+            feed_open(&mut after, &resumed, &mut t),
+            OpenRxOutcome::Verified { .. }
+        ),
+        "a4-2: the same incident resumed under a newer epoch still goes through"
+    );
+    let fresh = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        2,
+        5,
+        7,
+        [0x22; 8],
+        1,
+        None,
+        None,
+        "",
+    );
+    assert!(
+        matches!(
+            feed_open(&mut after, &fresh, &mut t),
+            OpenRxOutcome::Verified { .. }
+        ),
+        "a4-2: a genuinely new SOS with its own incident id still goes through"
+    );
+}
+
+/// duet-two 1798777317424: a beacon-only (TRNG-fault) seq restarts at `OPEN_TRNG_FAULT_SEQ_BASE`
+/// after every boot, so it cannot be ordered against a cancel. A true double-fault boot 2 at
+/// BASE+1, after a cancel at BASE+2, MUST NOT be dropped as a cancelled incident.
+#[test]
+fn deep_review_a4_2_beacon_only_seq_is_exempt_from_the_cancel_check() {
+    use kestrel_node::open_sos::OPEN_TRNG_FAULT_SEQ_BASE as BASE;
+    let victim = derive_id(0x44, 0);
+    let inc = [0x14; 8];
+    let frame = |kind, seq| build_simple_frame(&victim, kind, 1, seq, 7, inc, 5, None, None, "");
+    let mut e = OpenSosEngine::new();
+    let mut t = 1_000u64;
+    assert!(matches!(
+        feed_open(&mut e, &frame(OPEN_KIND_DISTRESS, BASE + 1), &mut t),
+        OpenRxOutcome::Verified { .. }
+    ));
+    assert!(matches!(
+        feed_open(&mut e, &frame(OPEN_KIND_DISTRESS_CANCEL, BASE + 2), &mut t),
+        OpenRxOutcome::Verified { .. }
+    ));
+    // Boot 2 of the same double-faulted device: same key, same fixed incident id, BASE+1 again.
+    // A fresh receiver holding only the restored mark, so no replay ring can drop it first.
+    let mut saved = [0u8; kestrel_node::open_sos::OPEN_CANCEL_MARKS_ENCODED_LEN];
+    let n = e.encode_cancel_marks(&mut saved);
+    let mut after = OpenSosEngine::new();
+    after.restore_cancel_marks(&saved[..n]);
+    let boot2 = build_simple_frame(
+        &victim,
+        OPEN_KIND_DISTRESS,
+        1,
+        BASE + 1,
+        7,
+        inc,
+        2,
+        None,
+        None,
+        "go",
+    );
+    assert!(
+        matches!(
+            feed_open(&mut after, &boot2, &mut t),
+            OpenRxOutcome::Verified { .. }
+        ),
+        "a beacon-only seq is never dropped by the cancel check"
+    );
+}
+
 #[test]
 fn double_fault_beacon_only_a_per_activation_incident_id_differs_within_boot() {
     let mut storage = MemSecureStorage::new();
