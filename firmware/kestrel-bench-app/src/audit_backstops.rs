@@ -18363,3 +18363,94 @@ fn deep_review_df_base_plus_1_after_cancel_at_base_plus_2_is_shown_end_to_end() 
         "a true double-fault boot 2 at BASE+1 after a cancel at BASE+2 MUST be shown"
     );
 }
+
+/// claude 1798783385815 hole 2: a receiver in a degraded fault with a trusted store keeps new cancel
+/// marks across a restart, so an old call can't come back.
+#[test]
+fn deep_review_hole2_a_degraded_fault_receiver_saves_its_cancel_marks() {
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS_CANCEL};
+    let victim = OpenIdentity::derive_from_seeds(&[0x44; 32], &[0x44 ^ 0xA5; 32], 0).unwrap();
+    let mk = |kind: u8, seq: u32| -> Vec<u8> {
+        let params = OpenFrameParams {
+            epoch: 1,
+            seq,
+            hop_start: 7,
+            kind,
+            incident_id: [0x13; 8],
+            secs_since_activation: 5,
+            batt_pct: 80,
+            battery_critical: false,
+            triage: [0, 0],
+            ext: &[],
+            position: None,
+            gps_utc: None,
+            challenge_echo: None,
+            text: "",
+            include_dh_key: false,
+        };
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = victim
+            .build_frame(&params, LORA_MAX_FRAME_LEN, &mut buf)
+            .unwrap();
+        buf[..n].to_vec()
+    };
+    let d10 = mk(kestrel_core::open::OPEN_KIND_DISTRESS, 10);
+    let c20 = mk(OPEN_KIND_DISTRESS_CANCEL, 20);
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+
+    let (mut app1, sh1) = {
+        let sh = Rc::new(Sh::default());
+        let app = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(sh.clone()),
+            Rng([0xF1; 32], 0),
+            Clk(sh.clone()),
+            Led,
+            NoopDisplay,
+            store_on(&backing),
+        );
+        (app, sh)
+    };
+    sh1.now.set(1_000);
+    rf_rx(&mut app1, &sh1, &d10);
+    assert!(app1.open_inbox.has_active_alarm(), "the SOS is heard");
+    sh1.now.set(3_000);
+    rf_rx(&mut app1, &sh1, &c20);
+    assert!(!app1.open_inbox.has_active_alarm(), "the cancel clears it");
+    app1.fault_mode = Some("ENTROPY FAULT");
+    for t in (4_000u64..=12_000).step_by(1_000) {
+        sh1.now.set(t);
+        app1.poll();
+    }
+    assert!(
+        backing.borrow().contains_key("open_cxl.bin"),
+        "hole 2: a degraded-fault receiver with a trusted store saves its mark"
+    );
+    drop(app1);
+
+    let sh2 = Rc::new(Sh::default());
+    let mut app2 = BenchApp::init_persistent(
+        "T-DECK",
+        NodeRole::Client,
+        Bus(sh2.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh2.clone()),
+        Rng([0xF2; 32], 0),
+        Clk(sh2.clone()),
+        Led,
+        NoopDisplay,
+        store_on(&backing),
+    );
+    sh2.now.set(1_000);
+    rf_rx(&mut app2, &sh2, &d10);
+    assert!(
+        !app2.open_inbox.has_active_alarm(),
+        "a4-2: after a restart a replayed old DISTRESS MUST NOT re-raise the cancelled SOS"
+    );
+}
