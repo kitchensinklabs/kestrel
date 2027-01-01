@@ -6957,6 +6957,22 @@ impl<
         self.fault_mode.is_some() || (self.storage.is_persistent() && !self.storage_ok)
     }
 
+    /// Whether the device can currently persist SOS state changes (`start` / `cancel`) cleanly:
+    /// `false` (`can_save=0`) when storage writes are blocked by a fault, when `open_sos.bin`
+    /// boot restore failed (`is_restore_failed`), when the running SOS is unsaved in RAM
+    /// (`is_ephemeral_sos` / `is_trng_failed`), or when the last cancel could not be saved to
+    /// flash (`!incident_active && has_active_on_disk`).
+    #[must_use]
+    fn sos_can_save(&self) -> bool {
+        let cancel_unsaved =
+            !self.open_sos.persisted_state().incident_active && self.open_sos.has_active_on_disk();
+        !self.storage_write_blocked()
+            && !self.open_sos.is_restore_failed()
+            && !self.open_sos.is_ephemeral_sos()
+            && !self.open_sos.is_trng_failed()
+            && !cancel_unsaved
+    }
+
     /// Persist `data` under `key` strictly:
     /// - Fails closed (`false`) if `fault_mode` is latched or a persistent flash backend is down.
     /// - Succeeds (`true`) without writing ONLY for non-persistent RAM test backends.
@@ -14057,7 +14073,7 @@ impl<
                             };
                             let _ = write!(
                                 reply_buf,
-                                "ok open hw_band={} gen={} ep={} active={} test={} arm={} alarms={} rx={} relay_q={} cancel_save={}",
+                                "ok open hw_band={} gen={} ep={} active={} test={} arm={} alarms={} rx={} relay_q={} cancel_save={} can_save={}",
                                 self.hw_band.as_str(),
                                 st.open_id_gen,
                                 st.open_epoch,
@@ -14067,7 +14083,8 @@ impl<
                                 u8::from(self.open_inbox.has_active_alarm()),
                                 self.open_inbox.total_rx(),
                                 self.open_sos.pending_relay_count(),
-                                cancel_save_s
+                                cancel_save_s,
+                                u8::from(self.sos_can_save())
                             );
                         }
                         "open_tx" => {
@@ -14104,14 +14121,16 @@ impl<
                                     if region_prompt {
                                         let _ = write!(
                                             reply_buf,
-                                            "ok sos_countdown secs=10 test={} region_prompt=1",
-                                            u8::from(is_test)
+                                            "ok sos_countdown secs=10 test={} region_prompt=1 can_save={}",
+                                            u8::from(is_test),
+                                            u8::from(self.sos_can_save())
                                         );
                                     } else {
                                         let _ = write!(
                                             reply_buf,
-                                            "ok sos_countdown secs=10 test={}",
-                                            u8::from(is_test)
+                                            "ok sos_countdown secs=10 test={} can_save={}",
+                                            u8::from(is_test),
+                                            u8::from(self.sos_can_save())
                                         );
                                     }
                                 } else {
@@ -14147,7 +14166,11 @@ impl<
                         }
                         "sos_drop_responder" => {
                             if self.drop_sos_responder_and_reopen(now) {
-                                let _ = write!(reply_buf, "ok sos_responder_dropped");
+                                let _ = write!(
+                                    reply_buf,
+                                    "ok sos_responder_dropped can_save={}",
+                                    u8::from(self.sos_can_save())
+                                );
                             } else {
                                 let _ = write!(reply_buf, "err no_active_sos");
                             }
