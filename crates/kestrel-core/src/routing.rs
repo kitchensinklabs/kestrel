@@ -6276,5 +6276,26 @@ mod tests {
         );
         assert!(ring.would_suppress(&f_wrap, t_pre_wrap + 1_000));
         assert!(!ring.would_suppress(&f_wrap, t_pre_wrap + 60_500));
+
+        // 3. Rebase mutant-killer (`@claude` 1798771543770): inserting into a POPULATED ring at
+        //    `base + 2^33` (> 49.7 days after base) MUST rebase so the new entry is suppressed 1 s
+        //    later (without rebase, delta clamps to u32::MAX and reads as expired immediately!).
+        let mut ring_far = RelaySeenRing::<8>::new(60_000);
+        let f_early = mk_dm(3, 0, 10);
+        let f_far = mk_dm(3, 0, 11);
+        assert_eq!(
+            ring_far.evaluate_relay_with_grant(&f_early, 1_000),
+            RelayGrant::Initial
+        );
+        let t_far = 1_000 + (1u64 << 33);
+        assert_eq!(
+            ring_far.evaluate_relay_with_grant(&f_far, t_far),
+            RelayGrant::Initial
+        );
+        assert!(
+            ring_far.would_suppress(&f_far, t_far + 1_000),
+            "RelaySeenRing: entry inserted at base + 2^33 into populated ring must stay suppressed 1 s later"
+        );
+        assert!(!ring_far.would_suppress(&f_far, t_far + 61_000));
     }
 }

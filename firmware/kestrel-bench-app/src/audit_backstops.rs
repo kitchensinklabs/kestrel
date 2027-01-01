@@ -13542,6 +13542,19 @@ fn ram_reclaim_dual_rx_seen_rebase_and_ble_pending_tx_slot_roundtrip() {
     assert!(app.was_recently_delivered(d_wrap, t_wrap + 5_000));
     assert!(!app.was_recently_delivered(d_wrap, t_wrap + 10_500));
 
+    // Rebase mutant-killer (`@claude` 1798771543770): populated `dual_rx_seen` at `base + 2^33`!
+    let (mut app_far, _) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xAA; 32]);
+    let d_early = [0x44; 12];
+    let d_far = [0x55; 12];
+    app_far.mark_recently_delivered(d_early, 1_000);
+    let t_far = 1_000 + (1u64 << 33);
+    app_far.mark_recently_delivered(d_far, t_far);
+    assert!(
+        app_far.was_recently_delivered(d_far, t_far + 1_000),
+        "dual_rx_seen: entry inserted at base + 2^33 into populated table must stay suppressed 1 s later"
+    );
+    assert!(!app_far.was_recently_delivered(d_far, t_far + 11_000));
+
     // BlePendingTx compact slot round-trip (`None` and `Some(slot)`).
     assert!(app.enqueue_ble_raw_frame(None, Some(2), b"BLE_TEST_A", "T1"));
     assert!(app.enqueue_ble_raw_frame(Some(1), None, b"BLE_TEST_B", "T2"));

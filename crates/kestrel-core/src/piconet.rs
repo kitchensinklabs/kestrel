@@ -1663,5 +1663,18 @@ mod tests {
         assert!(ring.allow_forward(&f2, t_wrap));
         assert!(!ring.allow_forward(&f2, t_wrap + 5_000));
         assert!(ring.allow_forward(&f2, t_wrap + 31_000));
+
+        // Rebase mutant-killer (`@claude` 1798771543770): populated ring at `base + 2^33`.
+        let mut ring_far = PiconetSeenRing::<8>::new(30_000);
+        let f_early = mk_grp(10);
+        let f_far = mk_grp(11);
+        assert!(ring_far.allow_forward(&f_early, 1_000));
+        let t_far = 1_000 + (1u64 << 33);
+        assert!(ring_far.allow_forward(&f_far, t_far));
+        assert!(
+            !ring_far.allow_forward(&f_far, t_far + 1_000),
+            "PiconetSeenRing: entry inserted at base + 2^33 into populated ring must stay suppressed 1 s later"
+        );
+        assert!(ring_far.allow_forward(&f_far, t_far + 31_000));
     }
 }
