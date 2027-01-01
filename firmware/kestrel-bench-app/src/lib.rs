@@ -2310,6 +2310,10 @@ const SOS_GROUP_R4_LISTEN_MS: u32 = 302_000;
 const SOS_GROUP_R4_MAX_LISTENS_PER_HOUR: u8 = 3;
 const SOS_GROUP_MAX_HOLD_ENTRIES: usize = 4;
 const SOS_GROUP_R4_NONE: u8 = 0xFF;
+/// Hard ceiling (`15 s`) on waiting for home `GROUP_SOS_PASS` / `RELAY_LOCAL` / `DM_RETRY` to
+/// drain before entering R4 targeted listen (`R-07 Part 1 v4 B3`: prevents a busy 1% G1 queue
+/// from holding `r4_pending_idx` indefinitely).
+const SOS_GROUP_R4_PENDING_MAX_MS: u32 = 15_000;
 
 const HOLD_FLAG_ACTIVE: u8 = 1 << 0;
 const HOLD_FLAG_TOMBSTONE: u8 = 1 << 1;
@@ -16956,9 +16960,39 @@ impl<
                     self.display_dirty = true;
                     return true;
                 }
+                Err(kestrel_node::NodeError::TableFull) => {
+                    if self.node.held_dm_count_for(&peer_id)
+                        >= kestrel_core::routing::MAX_HELD_DMS_PER_PEER
+                    {
+                        self.set_headline("DM HOLD FULL");
+                        self.set_last_msg("NOT QUEUED (2 MAX)");
+                    } else if self.node.held_dm_count_total()
+                        >= kestrel_core::routing::MAX_HELD_DMS_TOTAL
+                    {
+                        self.set_headline("DM HOLD FULL");
+                        self.set_last_msg("NOT QUEUED (4 MAX)");
+                    } else {
+                        self.set_headline("DM QUEUE FULL");
+                        self.set_last_msg("WAIT FOR ACK");
+                    }
+                    self.display_dirty = true;
+                    return false;
+                }
+                Err(kestrel_node::NodeError::DutyCycleExceeded) => {
+                    self.set_headline("TX BLOCKED");
+                    self.set_last_msg("LORA TX OFF");
+                    self.display_dirty = true;
+                    return false;
+                }
+                Err(kestrel_node::NodeError::NotFound) => {
+                    self.set_headline("DM NO SESSION");
+                    self.set_last_msg("PAIR PEER FIRST");
+                    self.display_dirty = true;
+                    return false;
+                }
                 Err(_) => {
-                    self.set_headline("DM HOLD FULL");
-                    self.set_last_msg("NOT QUEUED (2 MAX)");
+                    self.set_headline("DM NOT QUEUED");
+                    self.set_last_msg("INVALID DM");
                     self.display_dirty = true;
                     return false;
                 }
@@ -19041,7 +19075,6 @@ impl<
             && self.radio_ready
             && !self.rescue_attempt.rf_stay_off_home
             && !self.sos_group.is_r4_listen_active()
-            && self.sos_group.r4_pending_idx == SOS_GROUP_R4_NONE
             && !self.open_sos.is_distress_active()
             && !self.open_sos.has_pending_cancel();
         if !eligible {
@@ -19065,7 +19098,17 @@ impl<
         }
         let w_ms = u64::from(self.rendezvous_scan_timing.window_ms);
         let p_ms = u64::from(self.rendezvous_scan_timing.period_ms);
+        let r4_pending_active = self.sos_group.r4_pending_idx != SOS_GROUP_R4_NONE
+            && !wrap_u32_reached(now as u32, self.sos_group.r4_until_ms);
         if self.is_rendezvous_scan_active() {
+            if r4_pending_active {
+                // Bounded R4 pending window (<= 15 s): return to home immediately so GROUP_SOS_PASS
+                // or a released held DM airs before R4 targeted listen begins, WITHOUT zeroing
+                // `rendezvous_scan_last_done_ms` (preserving PR #65's 66 s starvation bound).
+                self.exit_rendezvous_scan(now);
+                self.rendezvous_scan_next_ms = now;
+                return;
+            }
             if now >= self.rendezvous_scan_until_ms {
                 // Review #2: Never chop an in-flight tail DISTRESS frame on scan exit; defer up
                 // to the bounded `RENDEZVOUS_SCAN_RX_DEFER_MAX_MS` (`1.4 s`) ceiling.
@@ -19106,6 +19149,10 @@ impl<
                     && s.sos_target == SOS_TARGET_NONE
                     && now >= s.send_at_ms
             });
+            if r4_pending_active {
+                self.rendezvous_scan_next_ms = now;
+                return;
+            }
             let blocked_by_home = awaiting_reply || home_tx_due;
             if blocked_by_home && !starved {
                 self.rendezvous_scan_next_ms = now;
@@ -19293,8 +19340,24 @@ impl<
 
     #[inline(never)]
     fn on_sos_group_activated(&mut self, inc_id: [u8; 8], is_test: bool, now: u64) {
+        self.on_sos_group_activated_opts(inc_id, is_test, false, now);
+    }
+
+    #[inline(never)]
+    fn on_sos_group_activated_opts(
+        &mut self,
+        inc_id: [u8; 8],
+        is_test: bool,
+        boot_resume: bool,
+        now: u64,
+    ) {
         self.sos_group.r4_entry_idx = SOS_GROUP_R4_NONE;
         self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
+        // R-07 Part 1 v4 B2: when this device's own real SOS starts, release all heartbeat-held
+        // DMs queued for other off-home victims so they are never stranded during our own SOS.
+        if !is_test {
+            let _ = self.node.release_all_held_dms(now);
+        }
         if is_test || self.ble_only || !self.region_configured {
             self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
             self.sos_group.set_group_mask(0);
@@ -19314,8 +19377,27 @@ impl<
         let off_home = self.home_differs_from_rendezvous();
         let now_u32 = now as u32;
         self.sos_group.active_incident_id = inc_id;
-        self.sos_group.seq = 0;
-        self.sos_group.hb_index = 0;
+        // R-07 Part 1 v4: on boot-resume, seed `seq` from persisted `open_epoch * 13 mod 64`
+        // (13 is coprime to 64) so the first post-reboot heartbeat never collides with the prior
+        // boot's 6-bit `hb_seq6` dedup residue, and seed `hb_index` from persisted elapsed time.
+        if boot_resume {
+            let st = self.open_sos.persisted_state();
+            self.sos_group.seq = st.open_epoch.wrapping_mul(13) & 0x3F;
+            self.sos_group.hb_index = if st.secs_since_activation >= 7_200 {
+                4
+            } else if st.secs_since_activation >= 3_600 {
+                3
+            } else if st.secs_since_activation >= 1_800 {
+                2
+            } else if st.secs_since_activation >= 600 {
+                1
+            } else {
+                0
+            };
+        } else {
+            self.sos_group.seq = 0;
+            self.sos_group.hb_index = 0;
+        }
         self.sos_group.set_stand_down_left(0);
         self.sos_group.set_group_mask(mask);
         self.sos_group.set_off_home(off_home);
@@ -19398,7 +19480,7 @@ impl<
                 self.tx_queue.iter().any(|s| {
                     s.used && matches!(s.tag, "GROUP_SOS_PASS" | "RELAY_LOCAL" | "DM_RETRY")
                 }) || self.node.has_pending_released_held_dm();
-            if !pass_pending {
+            if !pass_pending || wrap_u32_reached(now_u32, self.sos_group.r4_until_ms) {
                 let idx = usize::from(self.sos_group.r4_pending_idx);
                 self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
                 let _ = self.enter_r4_targeted_listen(idx, now);
@@ -19739,6 +19821,8 @@ impl<
             && !self.sos_group.is_r4_listen_active()
         {
             self.sos_group.r4_pending_idx = slot_idx as u8;
+            // Reuse unused `r4_until_ms` as the 15 s pending cap (`R-07 Part 1 v4 B3`, 0 B RAM).
+            self.sos_group.r4_until_ms = now_u32.wrapping_add(SOS_GROUP_R4_PENDING_MAX_MS);
         }
     }
 
@@ -21202,7 +21286,7 @@ impl<
             // so heartbeats continue after a power cycle and cancel emits STAND_DOWN to groups.
             if !self.open_sos.persisted_state().incident_is_test {
                 let inc_id = self.open_sos.persisted_state().incident_id;
-                self.on_sos_group_activated(inc_id, false, boot_ms);
+                self.on_sos_group_activated_opts(inc_id, false, true, boot_ms);
             }
         }
         self.init_open_rec_state_on_boot();

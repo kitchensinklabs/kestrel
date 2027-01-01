@@ -17273,36 +17273,37 @@ fn r07_part1_core_codec_mode_b_rejected_held_dm_queue_and_u32_wrap() {
         .unwrap();
     assert!(wlen <= LORA_MAX_FRAME_LEN);
 
-    // ReliableDmQueue §5.5 heartbeat hold: 0 aired while held, 2-per-peer cap, release-one vs all.
+    // ReliableDmQueue §5.5 heartbeat hold: 0 aired while held, 2-per-peer & 4-total cap, release-one vs all.
     let mut q = ReliableDmQueue::<8>::new();
     let mut nh = NextHopTable::<8>::new(60_000);
     let victim = [0xAA; 8];
-    assert!(q.track_held_for_heartbeat(victim, 1, 10, b"HELD_DM_1", 3_000));
-    assert!(q.track_held_for_heartbeat(victim, 1, 11, b"HELD_DM_2", 3_000));
+    assert!(q.track_held_plaintext_for_heartbeat(victim, 3, b"HELD_DM_1", 3_000));
+    assert!(q.track_held_plaintext_for_heartbeat(victim, 3, b"HELD_DM_2", 3_000));
     assert!(
-        !q.track_held_for_heartbeat(victim, 1, 12, b"HELD_DM_3_CAP", 3_000),
+        !q.track_held_plaintext_for_heartbeat(victim, 3, b"HELD_DM_3_CAP", 3_000),
         "v2.3 §2: 3rd held DM for same peer must be refused (max 2/peer)"
     );
     assert_eq!(q.held_count_for(&victim), 2);
+    assert_eq!(q.held_count_total(), 2);
     let mut out = [0u8; LORA_MAX_FRAME_LEN];
     assert!(
-        q.poll_due_retry(999_999, &mut nh, &mut out).is_none(),
+        q.take_due_held_plaintext(999_999, &mut out).is_none(),
         "held DMs must never fire before release"
     );
+    assert!(q.poll_due_retry(999_999, &mut nh, &mut out).is_none());
     assert!(q.poll_exhausted(999_999).is_none());
-    // Release ONE at t = 100_500 -> only oldest (seq 10) fires as attempt 1 (not fallback flood!).
+    // Release ONE at t = 100_500 -> only oldest (fifo 1) pops for deferred encryption.
     assert!(q.release_one_held_for_heartbeat(&victim, 100_500));
     assert_eq!(q.held_count_for(&victim), 1);
-    let tx1 = q.poll_due_retry(100_500, &mut nh, &mut out).unwrap();
-    assert_eq!(tx1.attempt, 1);
-    assert!(!tx1.is_fallback_flood);
-    assert_eq!(&out[..tx1.frame_len], b"HELD_DM_1");
-    assert!(q.poll_due_retry(101_000, &mut nh, &mut out).is_none());
-    // Release all remaining -> seq 11 fires at t = 102_000.
+    let (_, p1, _, _, _, len1) = q.take_due_held_plaintext(100_500, &mut out).unwrap();
+    assert_eq!(p1, victim);
+    assert_eq!(&out[..len1], b"HELD_DM_1");
+    assert!(q.take_due_held_plaintext(101_000, &mut out).is_none());
+    // Release all remaining -> fifo 2 pops at t = 102_000.
     assert_eq!(q.release_all_held_for_peer(&victim, 102_000), 1);
-    let tx2 = q.poll_due_retry(102_000, &mut nh, &mut out).unwrap();
-    assert_eq!(tx2.attempt, 1);
-    assert_eq!(&out[..tx2.frame_len], b"HELD_DM_2");
+    let (_, p2, _, _, _, len2) = q.take_due_held_plaintext(102_000, &mut out).unwrap();
+    assert_eq!(p2, victim);
+    assert_eq!(&out[..len2], b"HELD_DM_2");
 
     // Wrap-safe u32 deadline test across the 49.7-day rollover (`u32::MAX -> 0`, R-07 v2.1 Test 9).
     let before_wrap = u32::MAX - 1_000;
@@ -18145,12 +18146,18 @@ fn r07_part1_member_hold_alarm_passon_r4_security_and_heartbeat_dm_hold() {
                 member.lora_cfg.frequency_hz,
             );
             assert_eq!(member.lora_cfg.frequency_hz, 869_525_000);
-            // Advance past 302 s cap -> must exit cleanly back to G1 home!
-            m_sh.now.set(t_base + 304_000);
+            // Advance past 3 s drain loop + 302 s R4 cap (`t_base + 305_000`) -> must exit cleanly back to G1 home!
+            assert!(
+                member.sos_group.r4_until_ms.wrapping_sub(t_base as u32) <= 305_000,
+                "R4 listen #{attempt} deadline must stay within 3 s drain + 302 s cap"
+            );
+            m_sh.now.set(t_base + 305_000);
             member.poll();
             assert!(
                 !member.is_r4_targeted_listen_active(),
-                "R4 listen #{attempt} must expire at <= 302 s"
+                "R4 listen #{attempt} must expire at <= 302 s (now={} r4_until_ms={})",
+                t_base + 305_000,
+                member.sos_group.r4_until_ms
             );
             assert_eq!(member.lora_cfg.frequency_hz, 868_100_000);
         } else {
@@ -19522,4 +19529,757 @@ fn r07_part2_point3_gaps_60s_ttl_300s_cooldown_cancel_all_states_and_real_hs_tea
         }
     }
     let _ = OpenIdentity::derive_from_seeds(&[1u8; 32], &[2u8; 32], 0);
+}
+
+/// R-07 Part 1 v4 failing-first regression suite (`@claude` B1, B2, B3, boot-resume `hb_seq6`,
+/// and accurate `"DM HOLD FULL"` error text):
+/// 1. **B1 (duty budget spent & LoRa TX off):** releasing a held DM while G1 local duty budget is
+///    exhausted OR while LoRa TX is disabled MUST NOT silently discard it; the DM remains queued
+///    and encrypts/delivers with a fresh `(epoch, seq)` once budget recovers / TX re-enables.
+/// 2. **B2 (4-DM global hold cap, rescue-DM slot protection, & own-SOS hold release):**
+///    - 4 off-home victims × 2 DMs attempted each -> global held-DM count caps at 4 (never 8/8!),
+///      refusing the 5th with `"DM HOLD FULL"` / `"NOT QUEUED (4 MAX)"`.
+///    - Even when remaining queue slots are filled by ordinary private DMs (8/8 full), a rescue DM
+///      MUST succeed BOTH as rescuer (`OpenRescueInitiator`) AND as victim (`OpenRescueResponder`).
+///    - Starting the device's own real SOS immediately releases all held DMs for other victims.
+/// 3. **B3 (bounded 6b yield):** while `r4_pending_idx` waits behind busy home traffic (`RELAY_LOCAL`
+///    / `DM_RETRY`), `rendezvous_scan_last_done_ms` MUST NOT be zeroed, PR #65's 66 s forced scan
+///    still applies, and `r4_pending_idx` itself is time-bounded (<= 15 s) so a stalled queue
+///    never blocks rendezvous reception indefinitely.
+/// 4. **Boot-resume `hb_seq6` non-collision:** Boot 1 sends Notice + HB #0, victim reboots
+///    (`open_epoch` advances), Boot 2 sends its first HB -> member MUST NOT drop it as a duplicate
+///    and MUST release a held DM for the victim.
+/// 5. **Accurate refusal text:** held-DM send failure distinguishes per-peer cap (`2 MAX`),
+///    global cap (`4 MAX`), and LoRa TX off (`LORA TX OFF`).
+#[test]
+#[cfg(not(feature = "insecure-bench-group"))]
+fn r07_part1_v4_b1_released_held_dm_survives_duty_exhaustion_and_tx_off() {
+    use kestrel_core::group::{GroupChannel, GroupMode, SosGroupNotice, SosGroupNoticeKind};
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+    let pair_private = |a: &mut BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                        b: &mut BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                        seed_byte: u8,
+                        now: u64| {
+        let a_nid = *a.node.identity().node_id();
+        let b_nid = *b.node.identity().node_id();
+        let _ = a.node.keystore_mut().pin_peer(
+            b_nid,
+            *b.node.identity().ed_pub(),
+            *b.node.identity().x_pub(),
+        );
+        let _ = b.node.keystore_mut().pin_peer(
+            a_nid,
+            *a.node.identity().ed_pub(),
+            *a.node.identity().x_pub(),
+        );
+        let mut hi = NoiseHandshake::new(
+            a.node.identity(),
+            b_nid,
+            *b.node.identity().ed_pub(),
+            *b.node.identity().x_pub(),
+            true,
+            [seed_byte; 32],
+            None,
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new(
+            b.node.identity(),
+            a_nid,
+            *a.node.identity().ed_pub(),
+            *a.node.identity().x_pub(),
+            false,
+            [seed_byte ^ 0x5A; 32],
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 160];
+        let m1_l = hi.write_msg1(&[], &mut m1).unwrap();
+        let mut pt = [0u8; 32];
+        hr.read_msg1(&m1[..m1_l], &mut pt).unwrap();
+        let mut m2 = [0u8; 96];
+        let (m2_l, sr) = hr.write_msg2(&[], &mut m2).unwrap();
+        let (_, si) = hi.read_msg2(&m2[..m2_l], &mut pt).unwrap();
+        a.node.install_dm_session_at(b_nid, si, now).unwrap();
+        b.node.install_dm_session_at(a_nid, sr, now).unwrap();
+    };
+
+    // --- 1. B1: Released held DM MUST NOT be silently dropped on duty-budget exhaustion OR TX off ---
+    for case in ["duty_exhausted", "tx_off"] {
+        let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xE2; 32]);
+        let (mut member, m_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xE3; 32]);
+        member.node.set_role(NodeRole::Leaf);
+        pair_private(&mut member, &mut victim, 0x31, 5_000);
+        let v_nid = *victim.node.identity().node_id();
+        let m_nid = *member.node.identity().node_id();
+        let gid = [0xE4; 32];
+        let mut gv = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+        gv.allow_member(v_nid).unwrap();
+        gv.allow_member(m_nid).unwrap();
+        gv.set_sender_chain(v_nid, [0xE5; 32]).unwrap();
+        let vg = victim.node.install_group(gv).unwrap();
+        let (v_ep, v_ck, v_root) = victim
+            .node
+            .group(vg)
+            .unwrap()
+            .sender_chain_full(&v_nid)
+            .unwrap();
+        let mut gm = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+        gm.allow_member(v_nid).unwrap();
+        gm.allow_member(m_nid).unwrap();
+        gm.set_sender_chain(m_nid, [0xE6; 32]).unwrap();
+        gm.set_sender_chain_with_epoch(v_nid, v_ep, v_ck, v_root)
+            .unwrap();
+        let _ = member.node.install_group(gm).unwrap();
+
+        // Deliver off-home Notice from victim -> hold active on member.
+        let mut cbor = [0u8; 112];
+        let clen = SosGroupNotice {
+            kind: SosGroupNoticeKind::Notice,
+            incident_id: [0xE7; 8],
+            open_pub: [0xE8; 32],
+            seq: 1,
+            secs_since_activation: 5,
+            expiry_secs: 21_600,
+            off_home: true,
+            position: None,
+        }
+        .encode_cbor(&mut cbor)
+        .unwrap();
+        let mut wire = [0u8; LORA_MAX_FRAME_LEN];
+        let wlen = victim
+            .node
+            .send_group(vg, &cbor[..clen], 3, false, &mut wire)
+            .unwrap();
+        *m_sh.rx.borrow_mut() = wire[..wlen].to_vec();
+        m_sh.irq.set(0x0002);
+        m_sh.dio1.set(true);
+        m_sh.now.set(10_000);
+        member.poll();
+        let _ = take_tx(&m_sh);
+        assert!(member.has_sos_group_hold_for(&v_nid, 10_000));
+
+        // Hold 2 DMs while LoRa TX is enabled.
+        assert!(member.send_dm_to(v_nid, "B1_MSG_1", 11_000));
+        assert!(member.send_dm_to(v_nid, "B1_MSG_2", 11_100));
+        assert_eq!(member.node.held_dm_count_for(&v_nid), 2);
+
+        if case == "duty_exhausted" {
+            // Exhaust G1 1% local duty budget (36_000 ms/hr cap) by recording TX airtime.
+            for _ in 0..80 {
+                member.node.record_tx_airtime(255);
+            }
+        } else {
+            // Disable LoRa TX completely.
+            member.node.set_lora_tx_enabled(false);
+            // Also verify Nit #5: attempting a held DM while TX is off reports TX BLOCKED / LORA TX OFF!
+            // (Use a 2nd peer or cancel/re-arm check below; here check release-time preservation first.)
+        }
+
+        // Release both held DMs (e.g. stand-down / cancel) at t = 20_000.
+        assert_eq!(member.node.release_all_held_dms_for_peer(&v_nid, 20_000), 2);
+        let mut out = [0u8; LORA_MAX_FRAME_LEN];
+        assert!(
+            member
+                .node
+                .poll_reliable_dm_retry(20_000, &mut out)
+                .is_none(),
+            "B1 ({case}): send must fail while {case}"
+        );
+        // CRITICAL B1 GATE: Neither DM may have been silently discarded!
+        assert_eq!(
+            member.node.pending_reliable_dm_count(),
+            2,
+            "B1 ({case}): released held DMs MUST remain queued (not silently dropped!) on send error"
+        );
+
+        // Now restore budget (1 hour roll) or re-enable LoRa TX -> BOTH DMs must encrypt & transmit!
+        let recover_t = if case == "duty_exhausted" {
+            member.node.tick(3_700_000);
+            3_700_000
+        } else {
+            member.node.set_lora_tx_enabled(true);
+            30_000
+        };
+        let tx1 = member
+            .node
+            .poll_reliable_dm_retry(recover_t, &mut out)
+            .expect("B1: DM 1 must transmit once budget/TX recovers");
+        let dm1 = out[..tx1.frame_len].to_vec();
+        let tx2 = member
+            .node
+            .poll_reliable_dm_retry(recover_t, &mut out)
+            .expect("B1: DM 2 must transmit once budget/TX recovers");
+        let dm2 = out[..tx2.frame_len].to_vec();
+
+        // Victim decrypts BOTH recovered DMs cleanly!
+        for (idx, frame) in [(1, dm1), (2, dm2)] {
+            v_sh.out.borrow_mut().clear();
+            *v_sh.rx.borrow_mut() = frame;
+            v_sh.irq.set(0x0002);
+            v_sh.dio1.set(true);
+            v_sh.now.set(recover_t + idx * 500);
+            victim.poll();
+            let got = core::str::from_utf8(&victim.last_msg[..victim.last_msg_len]).unwrap_or("");
+            assert!(
+                got.contains("B1_MSG_"),
+                "B1 ({case}): victim must decrypt recovered DM #{idx}, got '{got}'"
+            );
+        }
+    }
+}
+
+#[test]
+#[cfg(not(feature = "insecure-bench-group"))]
+fn r07_part1_v4_b2_global_4_hold_cap_rescue_dm_slots_and_own_sos_release() {
+    use kestrel_core::group::{GroupChannel, GroupMode, SosGroupNotice, SosGroupNoticeKind};
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::routing::{DmSessionKind, RegionId};
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+    let make_pair = |a: &BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                     b: &BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                     sb: u8| {
+        let mut hi = NoiseHandshake::new(
+            a.node.identity(),
+            *b.node.identity().node_id(),
+            *b.node.identity().ed_pub(),
+            *b.node.identity().x_pub(),
+            true,
+            [sb; 32],
+            None,
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new(
+            b.node.identity(),
+            *a.node.identity().node_id(),
+            *a.node.identity().ed_pub(),
+            *a.node.identity().x_pub(),
+            false,
+            [sb ^ 0x33; 32],
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 160];
+        let l1 = hi.write_msg1(&[], &mut m1).unwrap();
+        let mut pt = [0u8; 32];
+        hr.read_msg1(&m1[..l1], &mut pt).unwrap();
+        let mut m2 = [0u8; 96];
+        let (l2, sr) = hr.write_msg2(&[], &mut m2).unwrap();
+        let (_, si) = hi.read_msg2(&m2[..l2], &mut pt).unwrap();
+        (si, sr)
+    };
+    let pair_private = |a: &mut BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                        b: &mut BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                        sb: u8,
+                        now: u64| {
+        let a_nid = *a.node.identity().node_id();
+        let b_nid = *b.node.identity().node_id();
+        let _ = a.node.keystore_mut().pin_peer(
+            b_nid,
+            *b.node.identity().ed_pub(),
+            *b.node.identity().x_pub(),
+        );
+        let _ = b.node.keystore_mut().pin_peer(
+            a_nid,
+            *a.node.identity().ed_pub(),
+            *a.node.identity().x_pub(),
+        );
+        let (si, sr) = make_pair(a, b, sb);
+        a.node.install_dm_session_at(b_nid, si, now).unwrap();
+        b.node.install_dm_session_at(a_nid, sr, now).unwrap();
+    };
+
+    // --- 2. B2: 4 off-home victims × 2 DMs -> capped at 4 total; rescue DMs work as rescuer AND victim; own SOS releases holds ---
+    {
+        let (mut member, m_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xF0; 32]);
+        member.node.set_role(NodeRole::Leaf);
+        let m_nid = *member.node.identity().node_id();
+        let gid = [0xF1; 32];
+        let mut gm = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+        gm.allow_member(m_nid).unwrap();
+        gm.set_sender_chain(m_nid, [0xF2; 32]).unwrap();
+
+        let mut victims = Vec::new();
+        for i in 0..4u8 {
+            let (mut v, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xF3 + i; 32]);
+            let v_nid = *v.node.identity().node_id();
+            gm.allow_member(v_nid).unwrap();
+            let mut gv = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+            gv.allow_member(v_nid).unwrap();
+            gv.allow_member(m_nid).unwrap();
+            gv.set_sender_chain(v_nid, [0xA0 + i; 32]).unwrap();
+            let vg = v.node.install_group(gv).unwrap();
+            let (ep, ck, root) = v.node.group(vg).unwrap().sender_chain_full(&v_nid).unwrap();
+            gm.set_sender_chain_with_epoch(v_nid, ep, ck, root).unwrap();
+            pair_private(&mut member, &mut v, 0x40 + i, 5_000);
+            victims.push((v, v_sh, v_nid, vg));
+        }
+        let _ = member.node.install_group(gm).unwrap();
+
+        // Activate off-home holds for all 4 victims.
+        for (i, (v, _, _, vg)) in victims.iter_mut().enumerate() {
+            let mut cbor = [0u8; 112];
+            let clen = SosGroupNotice {
+                kind: SosGroupNoticeKind::Notice,
+                incident_id: [0x50 + i as u8; 8],
+                open_pub: [0x60 + i as u8; 32],
+                seq: 1,
+                secs_since_activation: 5,
+                expiry_secs: 21_600,
+                off_home: true,
+                position: None,
+            }
+            .encode_cbor(&mut cbor)
+            .unwrap();
+            let mut wire = [0u8; LORA_MAX_FRAME_LEN];
+            let wlen = v
+                .node
+                .send_group(*vg, &cbor[..clen], 3, false, &mut wire)
+                .unwrap();
+            *m_sh.rx.borrow_mut() = wire[..wlen].to_vec();
+            m_sh.irq.set(0x0002);
+            m_sh.dio1.set(true);
+            m_sh.now.set(10_000 + (i as u64) * 500);
+            member.poll();
+            let _ = take_tx(&m_sh);
+        }
+
+        // Attempt 2 DMs to each of the 4 off-home victims -> MUST cap at 4 total held DMs!
+        let mut accepted = 0usize;
+        for (i, (_, _, v_nid, _)) in victims.iter().enumerate() {
+            for j in 0..2u8 {
+                if member.send_dm_to(*v_nid, "HELD", 20_000 + (i as u64) * 100 + u64::from(j)) {
+                    accepted += 1;
+                }
+            }
+        }
+        assert_eq!(
+            accepted, 4,
+            "B2: 4 off-home victims x 2 DMs must cap total held DMs at 4 (not 8!)"
+        );
+        // Verify accurate error text on the 4-max refusal (5th+ DM was refused by global cap!).
+        let hl4 = core::str::from_utf8(&member.headline[..member.headline_len]).unwrap_or("");
+        let lm4 = core::str::from_utf8(&member.last_msg[..member.last_msg_len]).unwrap_or("");
+        assert_eq!(hl4, "DM HOLD FULL");
+        assert!(
+            lm4.contains("4 MAX"),
+            "B2/Nit: global 4-hold refusal must name '4 MAX', got '{lm4}'"
+        );
+
+        // Now fill the remaining 4 slots with ordinary private reliable DMs (8/8 full!).
+        let (mut normal_peer, _) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xFA; 32]);
+        pair_private(&mut member, &mut normal_peer, 0x77, 21_000);
+        let np_nid = *normal_peer.node.identity().node_id();
+        for k in 0..4u64 {
+            assert!(
+                member.send_dm_to(np_nid, "ORD", 22_000 + k * 10),
+                "Remaining 4 queue slots must accept ordinary private DMs"
+            );
+        }
+        assert_eq!(member.node.pending_reliable_dm_count(), 8);
+
+        // Install BOTH a rescuer (`OpenRescueInitiator`) session AND a victim (`OpenRescueResponder`)
+        // session on `member` and prove rescue DMs SUCCEED even with 8/8 queue occupied!
+        let (other_victim, _) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xFB; 32]);
+        let (other_rescuer, _) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xFC; 32]);
+        let ov_open =
+            kestrel_core::open::OpenIdentity::derive_from_seeds(&[0x51; 32], &[0x52; 32], 0)
+                .unwrap();
+        let mem_open =
+            kestrel_core::open::OpenIdentity::derive_from_seeds(&[0x53; 32], &[0x54; 32], 0)
+                .unwrap();
+        let ov_nid = *ov_open.open_src_id();
+        let or_nid = *other_rescuer.node.identity().node_id();
+        let make_rescue_pair = |init: &kestrel_core::crypto::NodeIdentity,
+                                vic_open: &kestrel_core::open::OpenIdentity,
+                                sb: u8| {
+            let inc = [sb; 8];
+            let mut hi = NoiseHandshake::new_open_rescue_initiator(
+                init,
+                *vic_open.open_src_id(),
+                inc,
+                *vic_open.open_pub(),
+                *vic_open.open_x25519(),
+                [sb; 32],
+            )
+            .unwrap();
+            let mut hr = NoiseHandshake::new_open_rescue_responder(
+                vic_open,
+                inc,
+                *init.node_id(),
+                [sb ^ 0x33; 32],
+            )
+            .unwrap();
+            let imm = [0x42u8; 20];
+            let mut m1 = [0u8; 256];
+            let l1 = hi
+                .write_open_rescue_msg1_bound(init, &imm, &mut m1)
+                .unwrap();
+            let _ = hr.read_open_rescue_msg1_bound(&imm, &m1[..l1]).unwrap();
+            let mut pt = [0u8; 32];
+            let mut m2 = [0u8; 96];
+            let (l2, sr) = hr.write_msg2_bound(&imm, &[], &mut m2).unwrap();
+            let (_, si) = hi.try_read_msg2_bound(&imm, &m2[..l2], &mut pt).unwrap();
+            (si, sr)
+        };
+        let _ = other_victim;
+        let (si_resc, _) = make_rescue_pair(member.node.identity(), &ov_open, 0x81);
+        member
+            .node
+            .install_open_rescue_initiator_session_at(ov_nid, si_resc, 1, 1, 23_000)
+            .unwrap();
+        let mut f_out = [0u8; LORA_MAX_FRAME_LEN];
+        assert!(
+            member
+                .node
+                .send_open_rescue_initiator_dm(
+                    ov_nid,
+                    b"RESCUER_SOS_DM",
+                    3,
+                    true,
+                    None,
+                    23_100,
+                    &mut f_out,
+                )
+                .is_ok(),
+            "B2: rescue DM as RESCUER must NEVER be blocked by held/private DMs (TableFull)"
+        );
+
+        let (_, sr_vic) = make_rescue_pair(other_rescuer.node.identity(), &mem_open, 0x82);
+        member
+            .node
+            .install_open_rescue_dm_session(or_nid, 1, sr_vic, 23_200)
+            .unwrap();
+        member.node.set_sos_protected_peers([Some(or_nid), None]);
+        assert!(
+            member
+                .node
+                .send_sos_rescue_dm(or_nid, b"VICTIM_SOS_DM", 3, true, None, 23_300, &mut f_out)
+                .is_ok(),
+            "B2: rescue DM as VICTIM must NEVER be blocked by held/private DMs (TableFull)"
+        );
+
+        // Verify TX-off held-DM refusal names LORA TX OFF (not DM HOLD FULL)!
+        member.node.set_lora_tx_enabled(false);
+        assert!(!member.send_dm_to(victims[3].2, "TX_OFF_HELD", 23_400));
+        let hl_tx = core::str::from_utf8(&member.headline[..member.headline_len]).unwrap_or("");
+        assert_ne!(
+            hl_tx, "DM HOLD FULL",
+            "Nit: TX-off held-DM failure must NOT claim 'DM HOLD FULL', got '{hl_tx}'"
+        );
+        member.node.set_lora_tx_enabled(true);
+
+        // Finally: starting member's OWN real SOS MUST release all remaining held DMs!
+        member.on_sos_group_activated([0xDD; 8], false, 24_000);
+        for (_, _, v_nid, _) in &victims {
+            assert_eq!(
+                member.node.held_dm_count_for(v_nid),
+                0,
+                "B2: own SOS activation MUST release all held DMs for other victims"
+            );
+        }
+        let _ = DmSessionKind::Private;
+    }
+}
+
+#[test]
+#[cfg(not(feature = "insecure-bench-group"))]
+fn r07_part1_v4_b3_bounded_6b_yield_and_66s_starvation_scan() {
+    use kestrel_core::routing::RegionId;
+
+    // --- 3. B3: Bounded 6b yield (rendezvous_scan_last_done_ms NOT zeroed & 66 s starvation applies) ---
+    {
+        let (mut member, m_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xB3; 32]);
+        m_sh.now.set(1_000);
+        member.poll();
+        // Complete one scan window so `rendezvous_scan_last_done_ms` is anchored at ~28 s.
+        m_sh.now.set(25_000);
+        member.poll();
+        m_sh.now.set(30_000);
+        member.poll();
+        assert!(member.rendezvous_scan_last_done_ms > 0);
+        let anchored_done = member.rendezvous_scan_last_done_ms;
+
+        // Arm `r4_pending_idx` with a queued `RELAY_LOCAL` keeping `pass_pending = true`.
+        member.sos_group.holds[0] = SosGroupHoldEntry {
+            sender_id: [0x11; 8],
+            incident_id: [0x22; 8],
+            open_src_id: [0x33; 8],
+            expiry_ms: 999_999,
+            listen_hour_start_s: 0,
+            flags: HOLD_FLAG_ACTIVE | HOLD_FLAG_OFF_HOME,
+            listens_and_hb_seq: 0,
+        };
+        member.sos_group.r4_pending_idx = 0;
+        member.sos_group.r4_until_ms = 30_000u32.wrapping_add(15_000);
+        // Enqueue a due home TX (`RELAY_LOCAL` due at `starve_t - 1`) so `pass_pending` AND
+        // `home_tx_due` stay true across polls.
+        let starve_t = anchored_done + 70_000;
+        let _ =
+            member.enqueue_tx_class(b"DUMMY_RELAY", starve_t - 1, "RELAY_LOCAL", TxClass::Relay);
+
+        // Poll at t = 40_000 (inside 15 s pending window): `rendezvous_scan_last_done_ms` MUST NOT be zeroed!
+        m_sh.now.set(40_000);
+        member.poll_rendezvous_scan(40_000);
+        assert_eq!(
+            member.rendezvous_scan_last_done_ms, anchored_done,
+            "B3: r4_pending_idx must NOT zero rendezvous_scan_last_done_ms"
+        );
+        // Poll at t = starve_t (past 15 s pending cap AND past 66 s starvation ceiling): forced scan MUST fire!
+        member.poll_rendezvous_scan(starve_t);
+        assert_eq!(
+            member.rendezvous_scan_state, RENDEZVOUS_SCAN_FORCED,
+            "B3: PR #65 66 s starvation bound MUST fire forced scan even while r4_pending_idx is set"
+        );
+        // Reset scan to inactive and verify `poll_sos_group` itself caps `r4_pending_idx` at 15 s
+        // AND kills Mutant M7 (enter_r4_targeted_listen & exit_r4_targeted_listen reset
+        // `rendezvous_scan_last_done_ms` to `now`!).
+        member.exit_rendezvous_scan(starve_t + 5_000);
+        member.poll_sos_group(46_000);
+        assert_eq!(
+            member.sos_group.r4_pending_idx, SOS_GROUP_R4_NONE,
+            "B3: r4_pending_idx must be time-bounded even while RELAY_LOCAL remains queued"
+        );
+        assert!(
+            member.is_r4_targeted_listen_active(),
+            "B3: bounded r4_pending_idx must enter R4 listen at 15 s cap"
+        );
+        assert_eq!(
+            member.rendezvous_scan_last_done_ms, 46_000,
+            "Mutant M7: enter_r4_targeted_listen must reset rendezvous_scan_last_done_ms to now"
+        );
+        member.exit_r4_targeted_listen(50_000);
+        assert_eq!(
+            member.rendezvous_scan_last_done_ms, 50_000,
+            "Mutant M7: exit_r4_targeted_listen must reset rendezvous_scan_last_done_ms to now"
+        );
+    }
+}
+
+#[test]
+#[cfg(not(feature = "insecure-bench-group"))]
+fn r07_part1_v4_boot_resume_hb_seq_non_collision() {
+    use kestrel_core::group::{GroupChannel, GroupMode};
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let pair_private = |a: &mut BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                        b: &mut BenchApp<Bus, Con, Rng, Clk, Led, NoopDisplay, St>,
+                        seed_byte: u8,
+                        now: u64| {
+        let a_nid = *a.node.identity().node_id();
+        let b_nid = *b.node.identity().node_id();
+        let _ = a.node.keystore_mut().pin_peer(
+            b_nid,
+            *b.node.identity().ed_pub(),
+            *b.node.identity().x_pub(),
+        );
+        let _ = b.node.keystore_mut().pin_peer(
+            a_nid,
+            *a.node.identity().ed_pub(),
+            *a.node.identity().x_pub(),
+        );
+        let mut hi = NoiseHandshake::new(
+            a.node.identity(),
+            b_nid,
+            *b.node.identity().ed_pub(),
+            *b.node.identity().x_pub(),
+            true,
+            [seed_byte; 32],
+            None,
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new(
+            b.node.identity(),
+            a_nid,
+            *a.node.identity().ed_pub(),
+            *a.node.identity().x_pub(),
+            false,
+            [seed_byte ^ 0x5A; 32],
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 160];
+        let m1_l = hi.write_msg1(&[], &mut m1).unwrap();
+        let mut pt = [0u8; 32];
+        hr.read_msg1(&m1[..m1_l], &mut pt).unwrap();
+        let mut m2 = [0u8; 96];
+        let (m2_l, sr) = hr.write_msg2(&[], &mut m2).unwrap();
+        let (_, si) = hi.read_msg2(&m2[..m2_l], &mut pt).unwrap();
+        a.node.install_dm_session_at(b_nid, si, now).unwrap();
+        b.node.install_dm_session_at(a_nid, sr, now).unwrap();
+    };
+
+    // --- 4. Boot-resume `seq`/`hb_index` non-collision: Boot 2's first HB MUST release held DM ---
+    {
+        let backing: Rc<RefCell<std::collections::HashMap<String, Vec<u8>>>> =
+            Rc::new(RefCell::new(std::collections::HashMap::new()));
+        backing.borrow_mut().insert(
+            "region.bin".to_string(),
+            std::vec![RegionId::Eu868SubG1 as u8],
+        );
+        let v1_sh = Rc::new(Sh::default());
+        let mut victim1 = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(v1_sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(v1_sh.clone()),
+            Rng([0xC1; 32], 0),
+            Clk(v1_sh.clone()),
+            Led,
+            NoopDisplay,
+            St(
+                backing.clone(),
+                Cell::new(false),
+                Cell::new(storage::WipeFlushState::Complete),
+                Cell::new(false),
+                Cell::new(false),
+                Cell::new(false),
+            ),
+        );
+        let (mut member, m_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xC2; 32]);
+        member.node.set_role(NodeRole::Leaf);
+        pair_private(&mut member, &mut victim1, 0x91, 5_000);
+        let v_nid = *victim1.node.identity().node_id();
+        let m_nid = *member.node.identity().node_id();
+        let gid = [0xC3; 32];
+        let mut gv = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+        gv.allow_member(v_nid).unwrap();
+        gv.allow_member(m_nid).unwrap();
+        gv.set_sender_chain(v_nid, [0xC4; 32]).unwrap();
+        let vg = victim1.node.install_group(gv).unwrap();
+        let (ep, ck, root) = victim1
+            .node
+            .group(vg)
+            .unwrap()
+            .sender_chain_full(&v_nid)
+            .unwrap();
+        victim1.node.save_groups(&mut victim1.storage).unwrap();
+        let mut gm = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+        gm.allow_member(v_nid).unwrap();
+        gm.allow_member(m_nid).unwrap();
+        gm.set_sender_chain(m_nid, [0xC5; 32]).unwrap();
+        gm.set_sender_chain_with_epoch(v_nid, ep, ck, root).unwrap();
+        let _ = member.node.install_group(gm).unwrap();
+
+        // Boot 1 activates SOS, sends Notice(s) + Heartbeat #0 (`seq=3` -> `hb_seq6=3`).
+        assert!(victim1.arm_sos_countdown(false, 10_000));
+        v1_sh.now.set(20_500);
+        victim1.poll();
+        let mut t = 20_500u64;
+        for _ in 0..8 {
+            t += 1_500;
+            v1_sh.now.set(t);
+            victim1.poll();
+            for f in take_tx(&v1_sh) {
+                if FrameHeader::decode(&f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+                {
+                    *m_sh.rx.borrow_mut() = f;
+                    m_sh.irq.set(0x0002);
+                    m_sh.dio1.set(true);
+                    m_sh.now.set(t + 100);
+                    member.poll();
+                    let _ = take_tx(&m_sh);
+                }
+            }
+        }
+        // Advance to Boot 1's first heartbeat (10 min).
+        let hb1_t = t + 605_000;
+        v1_sh.now.set(hb1_t);
+        victim1.poll();
+        v1_sh.now.set(hb1_t + 500);
+        victim1.poll();
+        for f in take_tx(&v1_sh) {
+            if FrameHeader::decode(&f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+            {
+                *m_sh.rx.borrow_mut() = f;
+                m_sh.irq.set(0x0002);
+                m_sh.dio1.set(true);
+                m_sh.now.set(hb1_t + 600);
+                member.poll();
+                let _ = take_tx(&m_sh);
+            }
+        }
+        assert!(
+            member.sos_group.holds[0].has_hb_seen(),
+            "member must have recorded Boot 1 HB seq6"
+        );
+        let boot1_hb_seq6 = member.sos_group.holds[0].last_hb_seq6();
+
+        // Hold a DM on member for victim BEFORE victim reboots.
+        assert!(member.send_dm_to(v_nid, "AFTER_REBOOT_HB", hb1_t + 2_000));
+        assert_eq!(member.node.held_dm_count_for(&v_nid), 1);
+
+        // Reboot victim from persisted flash (`open_epoch` advances on reboot!).
+        drop(victim1);
+        let v2_sh = Rc::new(Sh::default());
+        v2_sh.now.set(1_000);
+        let mut victim2 = BenchApp::init_persistent(
+            "T-DECK",
+            NodeRole::Client,
+            Bus(v2_sh.clone()),
+            Sx126xHardwareConfig::default(),
+            Con(v2_sh.clone()),
+            Rng([0xC9; 32], 0),
+            Clk(v2_sh.clone()),
+            Led,
+            NoopDisplay,
+            St(
+                backing.clone(),
+                Cell::new(false),
+                Cell::new(storage::WipeFlushState::Complete),
+                Cell::new(false),
+                Cell::new(false),
+                Cell::new(false),
+            ),
+        );
+        assert!(victim2.open_sos.is_distress_active());
+        // Boot 2 drains Notice(s) then reaches its FIRST post-reboot Heartbeat.
+        let mut t2 = 1_000u64;
+        for _ in 0..8 {
+            t2 += 1_500;
+            v2_sh.now.set(t2);
+            victim2.poll();
+            let _ = take_tx(&v2_sh);
+        }
+        let hb2_t = t2 + 605_000;
+        v2_sh.now.set(hb2_t);
+        victim2.poll();
+        v2_sh.now.set(hb2_t + 500);
+        victim2.poll();
+        let mut delivered_hb2 = false;
+        for f in take_tx(&v2_sh) {
+            if FrameHeader::decode(&f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+            {
+                *m_sh.rx.borrow_mut() = f;
+                m_sh.irq.set(0x0002);
+                m_sh.dio1.set(true);
+                m_sh.now.set(hb1_t + 700_000);
+                member.poll();
+                delivered_hb2 = true;
+            }
+        }
+        assert!(
+            delivered_hb2,
+            "Boot 2 must emit its first post-reboot heartbeat"
+        );
+        assert_ne!(
+            member.sos_group.holds[0].last_hb_seq6(),
+            boot1_hb_seq6,
+            "Boot-resume HB seq6 must not collide with Boot 1's HB seq6"
+        );
+        assert_eq!(
+            member.node.held_dm_count_for(&v_nid),
+            0,
+            "Boot-resume first HB must NOT be skipped as a duplicate; it must release the held DM"
+        );
+    }
 }

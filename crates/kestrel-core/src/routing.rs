@@ -3557,8 +3557,12 @@ impl DmSessionKind {
 }
 
 /// Maximum number of ordinary private DMs held per peer for R-07 v2.3 §5.5 heartbeat delivery
-/// (prevents one victim's DMs from exhausting all `MAX_LOCAL_PENDING_DM = 8` shared queue slots).
+/// (prevents one victim's DMs from exhausting the shared queue).
 pub const MAX_HELD_DMS_PER_PEER: usize = 2;
+/// Maximum total number of heartbeat-held / deferred private DMs across ALL peers
+/// (`R-07 Part 1 v4 B2`: caps held DMs at 4 of `MAX_LOCAL_PENDING_DM = 8` so 4 off-home victims
+/// can never fill the entire reliable queue and starve rescue-class DMs).
+pub const MAX_HELD_DMS_TOTAL: usize = 4;
 
 #[derive(Clone, Copy)]
 #[allow(clippy::struct_excessive_bools)]
@@ -3847,6 +3851,23 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         )
     }
 
+    /// Returns `true` when the queue has capacity for a `want_ack` DM of `session_kind`
+    /// (`R-07 Part 1 v4 B2`: open-rescue DMs can reclaim a heartbeat-held/deferred `Private` slot
+    /// if the queue is full so held DMs can NEVER block rescue-initiator or rescue-responder DMs,
+    /// while preserving existing active in-flight private DM `TableFull` semantics).
+    #[must_use]
+    pub fn has_capacity_for(&self, session_kind: DmSessionKind) -> bool {
+        if !self.is_full() {
+            return true;
+        }
+        session_kind.is_any_open_rescue()
+            && self.slots.iter().any(|s| {
+                s.used
+                    && s.session_kind == DmSessionKind::Private
+                    && (s.hold_for_heartbeat || s.held_plaintext)
+            })
+    }
+
     /// Track an outbound `want_ack` DM frame with exact three-way [`DmSessionKind`] isolation.
     #[allow(clippy::too_many_arguments)]
     pub fn track_with_session_kind(
@@ -3864,9 +3885,29 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
             return false;
         }
-        let target_idx = self.slots.iter().position(|s| !s.used);
+        let target_idx = self.slots.iter().position(|s| !s.used).or_else(|| {
+            if !session_kind.is_any_open_rescue() {
+                return None;
+            }
+            // Rescue priority (`R-07 Part 1 v4 B2`): if all 8 slots are occupied, reclaim a
+            // heartbeat-held/deferred `Private` slot (zeroizing its plaintext buffer before reuse)
+            // so held DMs can never block rescue DMs.
+            self.slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    s.used
+                        && s.session_kind == DmSessionKind::Private
+                        && (s.hold_for_heartbeat || s.held_plaintext)
+                })
+                .min_by_key(|(_, s)| (u8::from(!s.hold_for_heartbeat), s.seq))
+                .map(|(i, _)| i)
+        });
         if let Some(idx) = target_idx {
             if let Some(slot) = self.slots.get_mut(idx) {
+                if slot.used {
+                    slot.frame.zeroize();
+                }
                 slot.used = true;
                 slot.via_ble = via_ble;
                 slot.is_recovery_reply = is_recovery_reply;
@@ -3904,53 +3945,25 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
             .count()
     }
 
-    /// Enqueue an ordinary private `want_ack` DM held for the recipient's next off-home SOS
-    /// heartbeat check-in (`R-07 v2.2 §5.5`, `v2.3 §2`): `attempts_sent = 0`, zero frames aired
-    /// until released, capped at [`MAX_HELD_DMS_PER_PEER`] (`2`) per peer.
-    #[allow(clippy::too_many_arguments)]
-    pub fn track_held_for_heartbeat(
-        &mut self,
-        peer_id: [u8; 8],
-        epoch: u16,
-        seq: u32,
-        frame: &[u8],
-        retry_interval_ms: u64,
-    ) -> bool {
-        if frame.is_empty()
-            || frame.len() > LORA_MAX_FRAME_LEN
-            || self.held_count_for(&peer_id) >= MAX_HELD_DMS_PER_PEER
-        {
-            return false;
-        }
-        let target_idx = self.slots.iter().position(|s| !s.used);
-        if let Some(idx) = target_idx {
-            if let Some(slot) = self.slots.get_mut(idx) {
-                slot.used = true;
-                slot.via_ble = false;
-                slot.is_recovery_reply = false;
-                slot.hold_for_heartbeat = true;
-                slot.held_plaintext = false;
-                slot.held_hop_start = 0;
-                slot.session_kind = DmSessionKind::Private;
-                slot.peer_id = peer_id;
-                slot.epoch = epoch;
-                slot.seq = seq;
-                slot.attempts_sent = 0;
-                slot.retry_interval_ms = retry_interval_ms.max(500);
-                slot.next_retry_ms = u64::MAX;
-                slot.frame_len = frame.len();
-                if let Some(dst) = slot.frame.get_mut(..frame.len()) {
-                    dst.copy_from_slice(frame);
-                }
-                return true;
-            }
-        }
-        false
+    /// Total number of currently heartbeat-held or deferred plaintext private DMs across all peers
+    /// (`R-07 Part 1 v4 B2`, capped at [`MAX_HELD_DMS_TOTAL`]).
+    #[must_use]
+    pub fn held_count_total(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|s| {
+                s.used
+                    && (s.hold_for_heartbeat || s.held_plaintext)
+                    && s.session_kind == DmSessionKind::Private
+            })
+            .count()
     }
 
     /// Enqueue an unencrypted private DM CBOR payload held for the recipient's next off-home SOS
-    /// heartbeat check-in (`R-07 Part 1 v3`): defers wire sequence allocation and Noise encryption
-    /// until release time so hours of intervening group/DM frames never cause `RejectReplay`.
+    /// heartbeat check-in (`R-07 Part 1 v3/v4`): defers wire sequence allocation and Noise
+    /// encryption until release time so hours of intervening group/DM frames never cause
+    /// `RejectReplay`. Capped at [`MAX_HELD_DMS_PER_PEER`] (`2`) per peer and
+    /// [`MAX_HELD_DMS_TOTAL`] (`4`) globally.
     pub fn track_held_plaintext_for_heartbeat(
         &mut self,
         peer_id: [u8; 8],
@@ -3961,6 +3974,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         if payload_cbor.is_empty()
             || payload_cbor.len() > LORA_MAX_FRAME_LEN
             || self.held_count_for(&peer_id) >= MAX_HELD_DMS_PER_PEER
+            || self.held_count_total() >= MAX_HELD_DMS_TOTAL
         {
             return false;
         }
@@ -4006,12 +4020,14 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
 
     /// Pop the earliest due released plaintext DM (`!hold_for_heartbeat && held_plaintext`) so
     /// `KestrelNode` can allocate a fresh `(epoch, seq)` and encrypt under the peer's current
-    /// `Private` session at transmit time (`R-07 Part 1 v3`), zeroizing the queue slot.
+    /// `Private` session at transmit time (`R-07 Part 1 v3/v4`), zeroizing the queue slot and
+    /// returning `(slot_idx, peer_id, hop_start, fifo_seq, retry_interval_ms, len)` so transient
+    /// send failures (`DutyCycleExceeded` / `TableFull`) can restore it cleanly (`B1`).
     pub fn take_due_held_plaintext(
         &mut self,
         now_ms: u64,
         out_payload: &mut [u8],
-    ) -> Option<([u8; 8], u8, usize)> {
+    ) -> Option<(usize, [u8; 8], u8, u32, u64, usize)> {
         let mut best_idx: Option<usize> = None;
         let mut best_key: (u64, u32) = (u64::MAX, u32::MAX);
         for (i, slot) in self.slots.iter().enumerate() {
@@ -4034,9 +4050,58 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         dst.copy_from_slice(src);
         let peer_id = slot.peer_id;
         let hop_start = slot.held_hop_start;
+        let fifo_seq = slot.seq;
+        let retry_ms = slot.retry_interval_ms;
         slot.frame.zeroize();
         *slot = PendingReliableDm::empty();
-        Some((peer_id, hop_start, len))
+        Some((idx, peer_id, hop_start, fifo_seq, retry_ms, len))
+    }
+
+    /// Restore a released plaintext DM back into `slot_idx` (or any free slot) with retry backoff
+    /// after a transient send error (`DutyCycleExceeded` / `TableFull`) so it is never silently
+    /// discarded (`R-07 Part 1 v4 B1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_released_held_plaintext(
+        &mut self,
+        slot_idx: usize,
+        peer_id: [u8; 8],
+        hop_start: u8,
+        fifo_seq: u32,
+        payload_cbor: &[u8],
+        retry_interval_ms: u64,
+        next_retry_ms: u64,
+    ) -> bool {
+        if payload_cbor.is_empty() || payload_cbor.len() > LORA_MAX_FRAME_LEN {
+            return false;
+        }
+        let target_idx = if self.slots.get(slot_idx).is_some_and(|s| !s.used) {
+            Some(slot_idx)
+        } else {
+            self.slots.iter().position(|s| !s.used)
+        };
+        if let Some(idx) = target_idx {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                slot.used = true;
+                slot.via_ble = false;
+                slot.is_recovery_reply = false;
+                slot.hold_for_heartbeat = false;
+                slot.held_plaintext = true;
+                slot.held_hop_start = hop_start;
+                slot.session_kind = DmSessionKind::Private;
+                slot.peer_id = peer_id;
+                slot.epoch = 0;
+                slot.seq = fifo_seq;
+                slot.attempts_sent = 0;
+                slot.retry_interval_ms = retry_interval_ms.max(500);
+                slot.next_retry_ms = next_retry_ms;
+                slot.frame_len = payload_cbor.len();
+                if let Some(dst) = slot.frame.get_mut(..payload_cbor.len()) {
+                    dst.copy_from_slice(payload_cbor);
+                }
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns `true` when at least one heartbeat-held DM has been released and is awaiting its
@@ -4086,6 +4151,20 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 && slot.session_kind == DmSessionKind::Private
                 && &slot.peer_id == peer_id
             {
+                slot.hold_for_heartbeat = false;
+                slot.next_retry_ms = now_ms;
+                released += 1;
+            }
+        }
+        released
+    }
+
+    /// Release ALL heartbeat-held DMs across all peers (e.g. when this device activates its own
+    /// real SOS, `R-07 Part 1 v4 B2`).
+    pub fn release_all_held(&mut self, now_ms: u64) -> usize {
+        let mut released = 0usize;
+        for slot in &mut self.slots {
+            if slot.used && slot.hold_for_heartbeat && slot.session_kind == DmSessionKind::Private {
                 slot.hold_for_heartbeat = false;
                 slot.next_retry_ms = now_ms;
                 released += 1;
