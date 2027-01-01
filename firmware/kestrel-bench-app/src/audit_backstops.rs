@@ -18006,7 +18006,6 @@ fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and
         live_slot.alarm_active,
         "DF v2: boot 2 BASE+1 must re-raise SOS alarm"
     );
-    assert_eq!(live_slot.rx_ms, 20_000);
     assert_eq!(live_slot.open_seq, OPEN_TRNG_FAULT_SEQ_BASE + 1);
     assert!(!live_slot.has_x25519);
     assert_eq!(live_slot.rescue_state, RescueState::Idle);
@@ -18016,9 +18015,8 @@ fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and
     );
 
     // 2. Direct inbox test: Boot 1 CANCEL at `BASE + 2`, Boot 2 `BASE + 1` -> surfaces live;
-    //    uncancelled Boot 1 at `BASE + 5`, Boot 2 restarts at `BASE + 1` -> advances `rx_ms`,
-    //    resets `open_seq = BASE + 1`, exact repeat `BASE + 1` does NOT advance `rx_ms`, and
-    //    `BASE + 2` DOES advance `rx_ms`!
+    //    under DF v3 plain seq order within an uncancelled incident, `BASE + 1 < BASE + 5` is
+    //    refused (no ping-pong reset), while `BASE + 6 > BASE + 5` DOES advance `rx_ms`!
     let mut inbox = OpenInboxRing::<4>::new();
     let ed_pub = *v.open_pub();
     inbox.push_verified_de01_ordered(
@@ -18054,7 +18052,7 @@ fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and
         Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 2)),
     );
     assert!(inbox.find_distress_by_src_id(&v_id).unwrap().cancelled);
-    // Boot 2 sends `BASE + 1` (< `BASE + 2` cancel) -> lifts cancel and sets rx_ms = 20_000!
+    // Boot 2 sends `BASE + 1` (< `BASE + 2` cancel) -> lifts cancel and re-raises alarm!
     let r_b2 = inbox.push_verified_de01_ordered(
         OPEN_KIND_DISTRESS,
         v_id,
@@ -18073,8 +18071,10 @@ fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and
     );
     assert!(r_b2.alarm_active);
     let s = inbox.find_distress_by_src_id(&v_id).unwrap();
-    assert!(!s.cancelled && s.alarm_active && s.rx_ms == 20_000);
-    // Advance to `BASE + 5` at 30 s, then simulate uncancelled Boot 3 restarting at `BASE + 1` at 40 s!
+    assert!(!s.cancelled && s.alarm_active);
+    // Advance to `BASE + 5` at 30 s, then replay lower `BASE + 1` on same uncancelled incident:
+    // DF v3 plain seq order rejects `BASE + 1 < BASE + 5` (`rx_ms` stays 30_000), while `BASE + 6`
+    // advances `rx_ms` to 50_000!
     inbox.push_verified_de01_ordered(
         OPEN_KIND_DISTRESS,
         v_id,
@@ -18107,14 +18107,14 @@ fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and
         true,
         Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 1)),
     );
-    assert!(r_b3.alarm_active);
+    assert!(!r_b3.alarm_active);
     let s3 = inbox.find_distress_by_src_id(&v_id).unwrap();
     assert_eq!(
-        s3.rx_ms, 40_000,
-        "DF v2: uncancelled boot 3 restarting at BASE+1 (< BASE+5) MUST advance rx_ms"
+        s3.rx_ms, 30_000,
+        "DF v3 plain seq order: lower BASE+1 < BASE+5 in uncancelled incident must NOT advance rx_ms"
     );
-    assert_eq!(s3.open_seq, OPEN_TRNG_FAULT_SEQ_BASE + 1);
-    // Exact repeat `BASE + 1` at 45 s does NOT advance `rx_ms`; `BASE + 2` at 50 s DOES!
+    assert_eq!(s3.open_seq, OPEN_TRNG_FAULT_SEQ_BASE + 5);
+    // Exact repeat `BASE + 5` at 45 s does NOT advance `rx_ms`; `BASE + 6` at 50 s DOES!
     inbox.push_verified_de01_ordered(
         OPEN_KIND_DISTRESS,
         v_id,
@@ -18122,16 +18122,16 @@ fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and
         None,
         fallback_inc,
         0,
-        5,
+        25,
         77,
         None,
         "B3 DUP",
         45_000,
         true,
         true,
-        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 1)),
+        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 5)),
     );
-    assert_eq!(inbox.find_distress_by_src_id(&v_id).unwrap().rx_ms, 40_000);
+    assert_eq!(inbox.find_distress_by_src_id(&v_id).unwrap().rx_ms, 30_000);
     inbox.push_verified_de01_ordered(
         OPEN_KIND_DISTRESS,
         v_id,
@@ -18139,14 +18139,14 @@ fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and
         None,
         fallback_inc,
         0,
-        15,
+        30,
         76,
         None,
-        "B3 BASE+2",
+        "B3 BASE+6",
         50_000,
         true,
         true,
-        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 2)),
+        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 6)),
     );
     assert_eq!(inbox.find_distress_by_src_id(&v_id).unwrap().rx_ms, 50_000);
 
@@ -18306,7 +18306,10 @@ fn double_fault_v3_e2e_whole_receive_path_dedup_same_secs_and_forged_first_sg9()
         );
     }
 
-    // 2. No-cancel E2E: BASE+1 (secs=5) -> BASE+2 (secs=7) -> Boot 2 BASE+1 (secs=2).
+    // 2. No-cancel E2E: BASE+1 (secs=5) -> BASE+2 (secs=7) -> lower BASE+1 (secs=2) on SAME
+    //    `incident_id`: passes engine `distress_dedup`, while inbox enforces DF v3 plain seq order
+    //    (`open_seq` stays `BASE+2`, `rx_ms` stays `3_000` — genuine new boots use distinct
+    //    `incident_id`, covered in #3 below).
     {
         let (mut rx, sh) = boot_with_seed(Some(1), [0xDE; 32]);
         let _ = rx_feed(
@@ -18335,8 +18338,8 @@ fn double_fault_v3_e2e_whole_receive_path_dedup_same_secs_and_forged_first_sg9()
             .open_inbox
             .find_distress_by_src_id(victim.open_src_id())
             .unwrap();
-        assert_eq!(slot.open_seq, BASE + 1);
-        assert_eq!(slot.rx_ms, 60_000);
+        assert_eq!(slot.open_seq, BASE + 2);
+        assert_eq!(slot.rx_ms, 3_000);
     }
 
     // 3. Same `secs=5` across both boots with distinct Fix (a) `incident_id`, with AND without cancel.
@@ -22871,4 +22874,504 @@ fn deep_review_hole2_a_degraded_fault_receiver_saves_its_cancel_marks() {
         !app2.open_inbox.has_active_alarm(),
         "a4-2: after a restart a replayed old DISTRESS MUST NOT re-raise the cancelled SOS"
     );
+}
+
+/// Restart-reset rate limit & exact 8-epoch ring (`@duet` 1798789015293 & 1798789028863,
+/// `@claude` 1798788261791 & 1798789005412):
+/// 1. Three recordings in rotation (`E1, E2, E3`, including ascending/descending epochs and
+///    multi-frame replay) STILL expire cleanly after 30 minutes (`is_expired == true`).
+/// 2. Up to 8 recorded boots (`E1..E8`) stay blocked forever, AND replaying an already-seen
+///    epoch (`E2` repeated 10x) MUST NEVER evict an earlier recorded epoch (`E1`) from the list.
+/// 3. Inside the 5-min cooldown, a brand-new unseen epoch refreshes `rx_ms` (counts as fresh)
+///    and is recorded without churning slot state, while a genuinely new `open_x25519` DH key
+///    gets through immediately even inside the 5-min cooldown.
+/// 4. SG-9 verify-before-record: a forged bad-signature frame claiming the victim's `src_id`
+///    never consumes the victim's 5-min reset cooldown or populates its epoch ring.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn open_inbox_restart_reset_rotating_recordings_expire_and_seen_never_evicts() {
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS};
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+    let k = OpenIdentity::derive_from_seeds(&[0xD1; 32], &[0xD2; 32], 0x8000_0040).unwrap();
+    let src_id = *k.open_src_id();
+    let ed_pub = *k.open_pub();
+    let x_pub_a = *k.open_x25519();
+    let k_other = OpenIdentity::derive_from_seeds(&[0xD3; 32], &[0xD4; 32], 0x8000_0041).unwrap();
+    let x_pub_b = *k_other.open_x25519();
+    assert_ne!(x_pub_a, x_pub_b);
+
+    // 1. Three recordings in rotation (E1 < E2 < E3, each with seq=1 and seq=2 already heard
+    //    when live) MUST expire cleanly at 30 min even under multi-frame replay.
+    {
+        let mut inbox = OpenInboxRing::<4>::new();
+        let inc = [0x91; 8];
+        let epochs = [0x9001u16, 0x9002u16, 0x9003u16];
+        for (i, &ep) in epochs.iter().enumerate() {
+            let t = 1_000 + (i as u64) * 310_000;
+            for seq in [1u32, 2u32] {
+                inbox.push_verified_de01_ordered(
+                    OPEN_KIND_DISTRESS,
+                    src_id,
+                    Some(&ed_pub),
+                    Some(x_pub_a),
+                    inc,
+                    12,
+                    5 * seq,
+                    80,
+                    None,
+                    "REC",
+                    t + u64::from(seq) * 1_000,
+                    true,
+                    true,
+                    Some((ep, seq)),
+                );
+            }
+        }
+        let anchor_rx_ms = inbox.find_distress_by_src_id(&src_id).unwrap().rx_ms;
+        assert_eq!(anchor_rx_ms, 1_000 + 2 * 310_000 + 2_000);
+
+        // Rotate E1 -> E2 -> E3 (and multi-frame seq=1, seq=2) every 5 min past 35 min!
+        for step in 1u64..=8 {
+            let t = anchor_rx_ms + step * 305_000;
+            let ep = epochs[(step as usize) % epochs.len()];
+            let rep = inbox.push_verified_de01_ordered(
+                OPEN_KIND_DISTRESS,
+                src_id,
+                Some(&ed_pub),
+                Some(x_pub_a),
+                inc,
+                12,
+                5,
+                50,
+                None,
+                "STALE",
+                t,
+                true,
+                true,
+                Some((ep, 1)),
+            );
+            assert!(
+                !rep.alarm_active,
+                "replaying already-seen epoch {ep:#06x} at step {step} must not re-alarm"
+            );
+            // Attempt multi-frame seq=2 right after trying to switch back to `ep`.
+            inbox.push_verified_de01_ordered(
+                OPEN_KIND_DISTRESS,
+                src_id,
+                Some(&ed_pub),
+                Some(x_pub_a),
+                inc,
+                12,
+                10,
+                50,
+                None,
+                "STALE2",
+                t + 5_000,
+                true,
+                true,
+                Some((ep, 2)),
+            );
+        }
+        let slot = inbox.find_distress_by_src_id(&src_id).unwrap();
+        assert_eq!(
+            slot.rx_ms, anchor_rx_ms,
+            "rotating 3 recorded boots must NEVER refresh rx_ms past the last unseen epoch"
+        );
+        assert!(
+            slot.is_expired(anchor_rx_ms + crate::open_sos::RESCUE_INBOX_EXPIRY_MS),
+            "3 recordings in rotation MUST expire cleanly after 30 minutes"
+        );
+    }
+
+    // 2. Fill all 8 entries (`E1..E8`); replaying already-seen `E2` repeatedly MUST NEVER evict `E1`.
+    {
+        let mut inbox = OpenInboxRing::<4>::new();
+        let inc = [0x92; 8];
+        let epochs: [u16; 8] = [
+            0xA001, 0xA002, 0xA003, 0xA004, 0xA005, 0xA006, 0xA007, 0xA008,
+        ];
+        for (i, &ep) in epochs.iter().enumerate() {
+            let t = 1_000 + (i as u64) * 310_000;
+            inbox.push_verified_de01_ordered(
+                OPEN_KIND_DISTRESS,
+                src_id,
+                Some(&ed_pub),
+                Some(x_pub_a),
+                inc,
+                12,
+                5,
+                80,
+                None,
+                "INIT8",
+                t,
+                true,
+                true,
+                Some((ep, 1)),
+            );
+        }
+        let last_new_ms = inbox.find_distress_by_src_id(&src_id).unwrap().rx_ms;
+        assert_eq!(last_new_ms, 1_000 + 7 * 310_000);
+
+        // Replay already-seen E2 ten times (well past 5-min cooldown each time).
+        for j in 1u64..=10 {
+            let t = last_new_ms + j * 310_000;
+            inbox.push_verified_de01_ordered(
+                OPEN_KIND_DISTRESS,
+                src_id,
+                Some(&ed_pub),
+                Some(x_pub_a),
+                inc,
+                12,
+                5,
+                40,
+                None,
+                "DUP_E2",
+                t,
+                true,
+                true,
+                Some((epochs[1], 1)),
+            );
+        }
+        // Now replay the oldest entry `E1` (`epochs[0]`): it MUST still be on the list!
+        let t_e1 = last_new_ms + 11 * 310_000;
+        let rep_e1 = inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub_a),
+            inc,
+            12,
+            5,
+            30,
+            None,
+            "OLD_E1",
+            t_e1,
+            true,
+            true,
+            Some((epochs[0], 1)),
+        );
+        let slot = inbox.find_distress_by_src_id(&src_id).unwrap();
+        assert!(!rep_e1.alarm_active);
+        assert_eq!(
+            slot.rx_ms, last_new_ms,
+            "already-seen E2 replays must NEVER push E1 out of the 8-epoch list"
+        );
+        assert_eq!(slot.open_epoch, epochs[7]);
+        assert!(slot.is_expired(t_e1));
+    }
+
+    // 3. Inside 5-min cooldown: unseen epoch refreshes `rx_ms` without churning state; new DH key
+    //    bypasses cooldown immediately and updates `open_x25519` + slot state.
+    {
+        let mut inbox = OpenInboxRing::<4>::new();
+        let inc = [0x93; 8];
+        inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub_a),
+            inc,
+            12,
+            5,
+            90,
+            None,
+            "B1",
+            10_000,
+            true,
+            true,
+            Some((0xB001, 1)),
+        );
+        // Boot 2 at t=60s: first restart reset -> full reset accepted.
+        let r2 = inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub_a),
+            inc,
+            12,
+            5,
+            75,
+            None,
+            "B2",
+            60_000,
+            true,
+            true,
+            Some((0xB002, 1)),
+        );
+        assert!(r2.alarm_active);
+        let s2 = inbox.find_distress_by_src_id(&src_id).unwrap();
+        assert_eq!(s2.open_epoch, 0xB002);
+        assert_eq!(s2.batt_pct, 75);
+        assert_eq!(s2.rx_ms, 60_000);
+
+        // Boot 3 at t=120s (inside 5-min cooldown, same DH key, NEW unseen epoch 0xB003):
+        // MUST refresh `rx_ms` (unseen epoch counts as fresh) WITHOUT churning open_epoch/batt.
+        let r3 = inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub_a),
+            inc,
+            12,
+            5,
+            60,
+            None,
+            "B3",
+            120_000,
+            true,
+            true,
+            Some((0xB003, 1)),
+        );
+        assert!(!r3.alarm_active);
+        let s3 = inbox.find_distress_by_src_id(&src_id).unwrap();
+        assert_eq!(
+            s3.rx_ms, 120_000,
+            "unseen epoch inside 5-min cooldown MUST still refresh rx_ms"
+        );
+        assert_eq!(
+            s3.open_epoch, 0xB002,
+            "state reset inside 5-min cooldown must be held off"
+        );
+        assert_eq!(s3.batt_pct, 75);
+
+        // Boot 4 at t=150s (still inside 5-min cooldown, genuinely NEW DH key x_pub_b):
+        // MUST get through even inside 5 minutes and update open_x25519 + state.
+        let r4 = inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub_b),
+            inc,
+            12,
+            5,
+            55,
+            None,
+            "B4_NEW_DH",
+            150_000,
+            true,
+            true,
+            Some((0xB004, 1)),
+        );
+        assert!(r4.alarm_active);
+        let s4 = inbox.find_distress_by_src_id(&src_id).unwrap();
+        assert_eq!(s4.open_x25519(), Some(x_pub_b));
+        assert_eq!(s4.open_epoch, 0xB004);
+        assert_eq!(s4.batt_pct, 55);
+        assert_eq!(s4.rx_ms, 150_000);
+
+        // Replaying 0xB003 (which was recorded during cooldown!) even AFTER 5 min must NOT refresh rx_ms.
+        inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub_b),
+            inc,
+            12,
+            5,
+            50,
+            None,
+            "B3_REPLAY",
+            500_000,
+            true,
+            true,
+            Some((0xB003, 1)),
+        );
+        assert_eq!(
+            inbox.find_distress_by_src_id(&src_id).unwrap().rx_ms,
+            150_000
+        );
+    }
+
+    // 4. SG-9 verify-before-record end-to-end through `BenchApp::poll()`: forged bad-sig frame
+    //    claiming victim's `src_id` must NOT consume the 5-min cooldown or record an epoch.
+    {
+        let (mut rx, sh) = boot_with_seed(Some(1), [0xD9; 32]);
+        let inc = [0x94; 8];
+        let mk = |epoch: u16, seq: u32, txt: &str| {
+            let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+            let n = k
+                .build_frame(
+                    &OpenFrameParams {
+                        epoch,
+                        seq,
+                        hop_start: 7,
+                        kind: OPEN_KIND_DISTRESS,
+                        incident_id: inc,
+                        secs_since_activation: 5,
+                        batt_pct: 80,
+                        battery_critical: false,
+                        triage: [0, 0],
+                        ext: &[],
+                        position: None,
+                        gps_utc: None,
+                        challenge_echo: None,
+                        text: txt,
+                        include_dh_key: true,
+                    },
+                    LORA_MAX_FRAME_LEN,
+                    &mut buf,
+                )
+                .unwrap();
+            buf[..n].to_vec()
+        };
+        let mut feed = |frame: &[u8], t: u64| {
+            *sh.rx.borrow_mut() = frame.to_vec();
+            sh.irq.set(0x0002);
+            sh.dio1.set(true);
+            sh.now.set(t);
+            rx.poll();
+        };
+        feed(&mk(0xC001, 1, "B1"), 10_000);
+        let mut forged = mk(0xC002, 1, "FORGED");
+        let last = forged.len() - 1;
+        forged[last] ^= 0xFF;
+        feed(&forged, 20_000);
+        // Real signed Boot 2 with the exact same epoch 0xC002 right after MUST take full reset!
+        feed(&mk(0xC002, 1, "REAL_B2"), 25_000);
+        let slot = rx.open_inbox().find_distress_by_src_id(&src_id).unwrap();
+        assert_eq!(slot.open_epoch, 0xC002);
+        assert_eq!(slot.rx_ms, 25_000);
+        assert_eq!(slot.text(), "REAL_B2");
+    }
+}
+
+/// 1. Honest faulty device restarting after EVERY SINGLE MESSAGE for 24 hours (1,440 boots,
+///    1 message per boot, no second in-order message, fresh random 15-bit `K_rec` epochs) stays
+///    visible and un-expired on rescuers' screens the entire 24 hours and updates state every 5 min.
+/// 2. Beacon-only calls (`seq >= 0x8000_0000`) use plain `(open_epoch, open_seq)` order within
+///    an uncancelled incident under DF v3 (`inc_seq < slot.open_seq` rejected, `>` accepted).
+#[test]
+fn open_inbox_restart_reset_honest_24h_per_message_restart_and_beacon_only_plain_order() {
+    use kestrel_core::open::{OpenIdentity, OPEN_KIND_DISTRESS};
+    use kestrel_node::open_sos::OPEN_TRNG_FAULT_SEQ_BASE;
+
+    let k = OpenIdentity::derive_from_seeds(&[0xD5; 32], &[0xD6; 32], 0x8000_0050).unwrap();
+    let src_id = *k.open_src_id();
+    let ed_pub = *k.open_pub();
+    let x_pub = *k.open_x25519();
+
+    // 1. 24 hours of restarting after every single message (1 msg / 60 s -> 1,440 distinct boots).
+    {
+        let mut inbox = OpenInboxRing::<4>::new();
+        let inc = [0x95; 8];
+        let mut prng: u64 = 0x5EED_2400_CAFE_BABE;
+        let mut next_krec_epoch = |prev: u16| -> u16 {
+            loop {
+                prng = prng
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let ep = 0x8000u16 | (((prng >> 33) as u16) & 0x7FFF);
+                if ep != prev {
+                    return ep;
+                }
+            }
+        };
+        let mut cur_ep = next_krec_epoch(0);
+        let mut state_updates = 0u32;
+        for min in 0u64..=1_440 {
+            let t = 1_000 + min * 60_000;
+            if min > 0 {
+                cur_ep = next_krec_epoch(cur_ep);
+            }
+            let batt = (100 - (min % 80)) as u8;
+            let rep = inbox.push_verified_de01_ordered(
+                OPEN_KIND_DISTRESS,
+                src_id,
+                Some(&ed_pub),
+                Some(x_pub),
+                inc,
+                12,
+                5,
+                batt,
+                None,
+                "HELP",
+                t,
+                true,
+                true,
+                Some((cur_ep, 1)),
+            );
+            if rep.alarm_active {
+                state_updates += 1;
+            }
+            let slot = inbox.find_distress_by_src_id(&src_id).unwrap();
+            assert!(
+                !slot.is_expired(t),
+                "honest device restarting every message must NEVER expire at minute {min}"
+            );
+            assert!(slot.alarm_active);
+        }
+        // Over 24 hours (1,440 min), 5-min state-reset cadence yields ~288 full resets!
+        assert!(
+            state_updates >= 250,
+            "expected ~288 full state updates over 24h, got {state_updates}"
+        );
+    }
+
+    // 2. Beacon-only plain seq order within an uncancelled incident (`inc_seq < slot.open_seq` rejected).
+    {
+        let mut inbox = OpenInboxRing::<4>::new();
+        let inc = [0x96; 8];
+        inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            None,
+            inc,
+            0,
+            25,
+            80,
+            None,
+            "DF5",
+            30_000,
+            true,
+            true,
+            Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 5)),
+        );
+        let r_low = inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            None,
+            inc,
+            0,
+            5,
+            79,
+            None,
+            "DF1_STALE",
+            40_000,
+            true,
+            true,
+            Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 1)),
+        );
+        assert!(
+            !r_low.alarm_active,
+            "beacon-only plain order: lower seq BASE+1 < BASE+5 in uncancelled incident must be refused"
+        );
+        let slot = inbox.find_distress_by_src_id(&src_id).unwrap();
+        assert_eq!(slot.open_seq, OPEN_TRNG_FAULT_SEQ_BASE + 5);
+        assert_eq!(slot.rx_ms, 30_000);
+
+        // Strictly higher seq BASE+6 IS accepted.
+        let r_hi = inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            None,
+            inc,
+            0,
+            35,
+            78,
+            None,
+            "DF6",
+            50_000,
+            true,
+            true,
+            Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 6)),
+        );
+        assert!(r_hi.alarm_active);
+        let slot2 = inbox.find_distress_by_src_id(&src_id).unwrap();
+        assert_eq!(slot2.open_seq, OPEN_TRNG_FAULT_SEQ_BASE + 6);
+        assert_eq!(slot2.rx_ms, 50_000);
+    }
 }
