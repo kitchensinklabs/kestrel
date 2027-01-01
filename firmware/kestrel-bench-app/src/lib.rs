@@ -2184,6 +2184,12 @@ const RENDEZVOUS_SCAN_PENDING_HS_HOLDOFF_MS: u64 = 5_000;
 /// Bounded maximum RX-in-progress deferral (`1.4 s`, > full 255 B EU868 G3 `1,283 ms` frame) on
 /// scan entry and exit so in-flight LoRa packets complete without letting noise pin the radio.
 const RENDEZVOUS_SCAN_RX_DEFER_MAX_MS: u64 = 1_400;
+/// Maximum number of scan periods (`3 * period_ms` = `66 s` default) that busy home traffic may
+/// defer or preempt off-home rendezvous listen-scanning before a forced full `window_ms` scan runs.
+const RENDEZVOUS_SCAN_MAX_STARVE_PERIODS: u64 = 3;
+const RENDEZVOUS_SCAN_INACTIVE: u8 = 0;
+const RENDEZVOUS_SCAN_ACTIVE: u8 = 1;
+const RENDEZVOUS_SCAN_FORCED: u8 = 2;
 
 /// Single configurable timing setting for R-07 Part 2 off-home RX-only rendezvous listen-scan.
 ///
@@ -3190,9 +3196,12 @@ pub struct BenchApp<
     last_rescue_rehs_ms: u64,
     /// R-07 Part 2 off-home RX-only rendezvous listen-scan setting & scheduler state.
     rendezvous_scan_timing: RendezvousScanTiming,
-    rendezvous_scan_active: bool,
+    rendezvous_scan_state: u8,
     rendezvous_scan_next_ms: u64,
     rendezvous_scan_until_ms: u64,
+    /// Monotonic timestamp of the most recent completed (un-preempted) rendezvous listen-scan
+    /// window, bounding anti-starvation deferral under continuous home traffic.
+    rendezvous_scan_last_done_ms: u64,
     /// Timestamp of most recent home-channel LoRa TX (used to hold off scan entry for replies).
     last_home_tx_ms: u64,
 }
@@ -3601,9 +3610,10 @@ impl<
             sos_radio_recovery_next_s: 0,
             last_rescue_rehs_ms: 0,
             rendezvous_scan_timing: RendezvousScanTiming::default_schedule(),
-            rendezvous_scan_active: false,
+            rendezvous_scan_state: RENDEZVOUS_SCAN_INACTIVE,
             rendezvous_scan_next_ms: 0,
             rendezvous_scan_until_ms: 0,
+            rendezvous_scan_last_done_ms: 0,
             last_home_tx_ms: 0,
         }
     }
@@ -8215,15 +8225,17 @@ impl<
         if !self.ble_only && !self.region_configured && !sos_assumed_rf_ok {
             return;
         }
-        // Review #2: Never preempt an active RX-only rendezvous listen-scan for an ordinary home
-        // TX while SX1262 is mid-frame receiving on the rendezvous frequency (bounded 1.4 s cap).
-        let defer_home_for_rdv_rx = self.rendezvous_scan_active
+        // Review #2 & Follow-up #2: Never preempt an active RX-only rendezvous listen-scan for an
+        // ordinary home TX while SX1262 is mid-frame receiving on rendezvous (bounded 1.4 s cap),
+        // or during an anti-starvation forced scan window (`RENDEZVOUS_SCAN_FORCED`, <= window_ms).
+        let defer_home_for_rdv_rx = self.is_rendezvous_scan_active()
             && !self.ble_only
-            && now
-                < self
-                    .rendezvous_scan_until_ms
-                    .saturating_add(RENDEZVOUS_SCAN_RX_DEFER_MAX_MS)
-            && self.radio.is_rx_active();
+            && (self.rendezvous_scan_state == RENDEZVOUS_SCAN_FORCED
+                || (now
+                    < self
+                        .rendezvous_scan_until_ms
+                        .saturating_add(RENDEZVOUS_SCAN_RX_DEFER_MAX_MS)
+                    && self.radio.is_rx_active()));
         let ready_idx = select_ready_tx_slot(
             &self.tx_queue,
             now,
@@ -8488,7 +8500,7 @@ impl<
                 let home_restore_cfg = if let Some(preset) = sos_slot_preset {
                     let saved_home = if self.region_configured
                         && !self.rescue_attempt.rf_stay_off_home
-                        && !self.rendezvous_scan_active
+                        && !self.is_rendezvous_scan_active()
                     {
                         Some(self.lora_cfg)
                     } else {
@@ -8510,7 +8522,7 @@ impl<
                     }
                     saved_home
                 } else {
-                    if self.rendezvous_scan_active {
+                    if self.is_rendezvous_scan_active() {
                         // Preempt RX-only rendezvous listen-scan fail-closed before home TX so
                         // ordinary traffic never leaks onto 869.525 MHz and incurs zero delay.
                         self.exit_rendezvous_scan(now);
@@ -9083,11 +9095,12 @@ impl<
             return Ok(());
         }
         let mut new_cfg = self.lora_cfg;
-        if self.rendezvous_scan_active {
-            if let Some((orig_tx_pwr, orig_preamble)) = self.pre_sos_lora_restore {
-                new_cfg.tx_power_dbm = orig_tx_pwr;
-                new_cfg.preamble_syms = orig_preamble;
-            }
+        // Part 2 follow-up #1: restore saved operator TX power & preamble whenever
+        // `pre_sos_lora_restore` is populated (during own SOS, rescue stay, OR rendezvous scan)
+        // so a mid-SOS region change never latches boosted SOS power/preamble as the new home.
+        if let Some((orig_tx_pwr, orig_preamble)) = self.pre_sos_lora_restore {
+            new_cfg.tx_power_dbm = orig_tx_pwr;
+            new_cfg.preamble_syms = orig_preamble;
         }
         new_cfg.frequency_hz = prof.frequency_hz;
         new_cfg.bandwidth_khz = prof.bandwidth_khz;
@@ -9125,9 +9138,10 @@ impl<
         self.lora_cfg = new_cfg;
         self.region = prof;
         self.region_configured = true;
-        self.rendezvous_scan_active = false;
+        self.rendezvous_scan_state = RENDEZVOUS_SCAN_INACTIVE;
         self.rendezvous_scan_next_ms = 0;
         self.rendezvous_scan_until_ms = 0;
+        self.rendezvous_scan_last_done_ms = 0;
         self.pre_sos_lora_restore = None;
         // F-02(b): Purge any queued SOS/cancel emergency slots built for an earlier preset so
         // they can never drain on the newly configured home preset.
@@ -18710,9 +18724,10 @@ impl<
         self.sos_rendezvous_last_tick_ms = 0;
         self.active_sos_duty_permille = 0;
         self.last_rescue_rehs_ms = 0;
-        self.rendezvous_scan_active = false;
+        self.rendezvous_scan_state = RENDEZVOUS_SCAN_INACTIVE;
         self.rendezvous_scan_next_ms = 0;
         self.rendezvous_scan_until_ms = 0;
+        self.rendezvous_scan_last_done_ms = 0;
         self.node.set_sos_protected_peers([None; 2]);
     }
 
@@ -18834,7 +18849,7 @@ impl<
     /// rendezvous listen-scan window.
     #[must_use]
     pub const fn is_rendezvous_scan_active(&self) -> bool {
-        self.rendezvous_scan_active
+        self.rendezvous_scan_state != RENDEZVOUS_SCAN_INACTIVE
     }
 
     /// Current R-07 Part 2 off-home RX-only rendezvous listen-scan timing setting.
@@ -18878,7 +18893,7 @@ impl<
 
     #[inline(never)]
     fn exit_rendezvous_scan(&mut self, now: u64) {
-        self.rendezvous_scan_active = false;
+        self.rendezvous_scan_state = RENDEZVOUS_SCAN_INACTIVE;
         if self.ble_only || !self.region_configured {
             return;
         }
@@ -18905,7 +18920,8 @@ impl<
             && !self.open_sos.has_pending_cancel();
         if !eligible {
             self.rendezvous_scan_next_ms = 0;
-            if self.rendezvous_scan_active {
+            self.rendezvous_scan_last_done_ms = 0;
+            if self.is_rendezvous_scan_active() {
                 if !self.rescue_attempt.rf_stay_off_home
                     && !self.open_sos.is_distress_active()
                     && !self.open_sos.has_pending_cancel()
@@ -18915,14 +18931,14 @@ impl<
                 {
                     self.exit_rendezvous_scan(now);
                 } else {
-                    self.rendezvous_scan_active = false;
+                    self.rendezvous_scan_state = RENDEZVOUS_SCAN_INACTIVE;
                 }
             }
             return;
         }
         let w_ms = u64::from(self.rendezvous_scan_timing.window_ms);
         let p_ms = u64::from(self.rendezvous_scan_timing.period_ms);
-        if self.rendezvous_scan_active {
+        if self.is_rendezvous_scan_active() {
             if now >= self.rendezvous_scan_until_ms {
                 // Review #2: Never chop an in-flight tail DISTRESS frame on scan exit; defer up
                 // to the bounded `RENDEZVOUS_SCAN_RX_DEFER_MAX_MS` (`1.4 s`) ceiling.
@@ -18934,6 +18950,7 @@ impl<
                 }
                 let win_start = self.rendezvous_scan_until_ms.saturating_sub(w_ms);
                 self.exit_rendezvous_scan(now);
+                self.rendezvous_scan_last_done_ms = now;
                 self.rendezvous_scan_next_ms =
                     win_start.saturating_add(p_ms).max(now.saturating_add(1));
             }
@@ -18941,12 +18958,17 @@ impl<
         }
         if self.rendezvous_scan_next_ms == 0 {
             self.rendezvous_scan_next_ms = now.saturating_add(p_ms);
+            self.rendezvous_scan_last_done_ms = now;
             return;
         }
         if now >= self.rendezvous_scan_next_ms {
-            // Review #1 / v4: Stay on home while awaiting a Noise_IK Msg2 (`pending_hs`, capped at
-            // `5 s` after `initiated_ms` so an offline peer's 120 s TTL never silences scanning),
-            // while inside the `2.5 s` post-home-TX reply hold-off, or when a home TX is due.
+            // Review #1 / v4 & Follow-up #2: Stay on home while awaiting a Noise_IK Msg2
+            // (`pending_hs`, capped at `5 s` after `initiated_ms`), while inside the `2.5 s`
+            // post-home-TX reply hold-off, or when a home TX is due — UNLESS no scan window has
+            // completed for `3 * period_ms` (`66 s` default), in which case force a full
+            // `window_ms` scan so busy home traffic can never starve SOS reception indefinitely.
+            let starved = now.saturating_sub(self.rendezvous_scan_last_done_ms)
+                >= p_ms.saturating_mul(RENDEZVOUS_SCAN_MAX_STARVE_PERIODS);
             let awaiting_reply = self.pending_hs.as_ref().is_some_and(|ph| {
                 now.saturating_sub(ph.initiated_ms) < RENDEZVOUS_SCAN_PENDING_HS_HOLDOFF_MS
             }) || (self.last_home_tx_ms > 0
@@ -18957,7 +18979,8 @@ impl<
                     && s.sos_target == SOS_TARGET_NONE
                     && now >= s.send_at_ms
             });
-            if awaiting_reply || home_tx_due {
+            let blocked_by_home = awaiting_reply || home_tx_due;
+            if blocked_by_home && !starved {
                 self.rendezvous_scan_next_ms = now;
                 return;
             }
@@ -18979,7 +19002,7 @@ impl<
                 .max(tx_hold_end)
                 .max(hs_hold_end)
                 .saturating_add(RENDEZVOUS_SCAN_RX_DEFER_MAX_MS);
-            if now < entry_defer_cap && self.radio.is_rx_active() {
+            if !(starved && blocked_by_home) && now < entry_defer_cap && self.radio.is_rx_active() {
                 return;
             }
             let preset = self.region.sos_rendezvous();
@@ -18987,7 +19010,11 @@ impl<
                 .pre_sos_lora_restore
                 .map_or(self.lora_cfg.tx_power_dbm, |(p, _)| p);
             if self.ensure_sos_rendezvous_configured_capped_drive(preset, Some(home_drive)) {
-                self.rendezvous_scan_active = true;
+                self.rendezvous_scan_state = if starved && blocked_by_home {
+                    RENDEZVOUS_SCAN_FORCED
+                } else {
+                    RENDEZVOUS_SCAN_ACTIVE
+                };
                 self.rendezvous_scan_until_ms = now.saturating_add(w_ms);
                 self.rendezvous_scan_next_ms = now.saturating_add(p_ms);
             }
@@ -19198,12 +19225,14 @@ impl<
         let mut stay_off_home = false;
         if let Some(preset) = preset_opt {
             if !self.ble_only {
-                if self.rendezvous_scan_active {
+                if self.is_rendezvous_scan_active() {
                     // Already tuned to rendezvous via R-07 Part 2 scan: hand off saved home
                     // config directly to Choice 2 stay with zero retune glitch!
                     saved_home = Some(self.home_lora_cfg());
                     stay_off_home = true;
-                    self.rendezvous_scan_active = false;
+                    self.rendezvous_scan_state = RENDEZVOUS_SCAN_INACTIVE;
+                    self.rendezvous_scan_next_ms = 0;
+                    self.rendezvous_scan_last_done_ms = now;
                 } else if !self.is_radio_on_sos_rendezvous(now) {
                     let prev_cfg = self.lora_cfg;
                     if !self.ensure_sos_rendezvous_configured(preset) {
@@ -19303,6 +19332,8 @@ impl<
     #[inline(never)]
     fn release_rescue_rf_stay(&mut self, now: u64) {
         self.rescue_attempt.rf_stay_off_home = false;
+        self.rendezvous_scan_next_ms = 0;
+        self.rendezvous_scan_last_done_ms = now;
         if let Some(home_cfg) = self.rescue_attempt.saved_home_lora.take() {
             if !self.ble_only {
                 let need_restore = self.lora_cfg.frequency_hz != home_cfg.frequency_hz
@@ -20735,7 +20766,7 @@ impl<
         if !self.open_sos.is_distress_active()
             && !self.open_sos.has_pending_cancel()
             && !self.rescue_attempt.rf_stay_off_home
-            && !self.rendezvous_scan_active
+            && !self.is_rendezvous_scan_active()
             && !self
                 .tx_queue
                 .iter()
