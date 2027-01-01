@@ -18163,3 +18163,299 @@ fn r07_part1_member_hold_alarm_passon_r4_security_and_heartbeat_dm_hold() {
         }
     }
 }
+
+/// R-07 Part 1 v2 (`@neon` review `1798770331725`):
+/// 1. `GROUP_SOS_PASS` MUST queue as `TxClass::Relay` (respecting 70% relay budget, never eating
+///    30% local reserve), with random CSMA jitter (`>= 200 ms`, clearing 80–140 ms ACK quiet gap),
+///    with our own 16-bit `relay_id` stamped in wire bytes `4..6`, and MUST be refused when
+///    `open_sos.is_leaf_forced()` is active!
+/// 2. When Victim X and Member B share 2 private Mode A groups (`g0`, `g1`), both copies of X's
+///    Notice/Heartbeat/StandDown for the same `incident_id` dedup onto ONE hold slot, ONE alarm,
+///    ONE pass-on, at most ONE released held DM per heartbeat window (`§5.5` rule 3), and a
+///    `StandDown` on `g1` alone clears & tombstones X's hold across BOTH groups!
+#[test]
+#[cfg(not(feature = "insecure-bench-group"))]
+#[allow(clippy::too_many_lines)]
+fn r07_part1_v2_neon_review_passon_relay_class_jitter_leaf_guard_and_shared_two_group_dedup() {
+    use kestrel_core::group::{GroupChannel, GroupMode, SosGroupNotice, SosGroupNoticeKind};
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{node_handle, FrameHeader, LORA_MAX_FRAME_LEN};
+
+    let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x81; 32]);
+    let (mut member, m_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x82; 32]);
+    let (mut leaf_sos_member, l_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0x83; 32]);
+    // Set member to Leaf so KestrelNode does NOT relay and member pass-on (`GROUP_SOS_PASS`) runs!
+    member.node.set_role(NodeRole::Leaf);
+
+    let v_nid = *victim.node.identity().node_id();
+    let m_nid = *member.node.identity().node_id();
+    let l_nid = *leaf_sos_member.node.identity().node_id();
+
+    let gid0 = [0x90; 32];
+    let gid1 = [0x91; 32];
+    let v_ck0 = [0x92; 32];
+    let v_ck1 = [0x93; 32];
+
+    for (gid, v_ck) in [(gid0, v_ck0), (gid1, v_ck1)] {
+        let mut gv = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+        gv.allow_member(v_nid).unwrap();
+        gv.allow_member(m_nid).unwrap();
+        gv.allow_member(l_nid).unwrap();
+        gv.set_sender_chain(v_nid, v_ck).unwrap();
+        let vg = victim.node.install_group(gv).unwrap();
+        let (ep, ck_s, root) = victim
+            .node
+            .group(vg)
+            .unwrap()
+            .sender_chain_full(&v_nid)
+            .unwrap();
+
+        for (app, own_ck) in [
+            (&mut member, [0x94; 32]),
+            (&mut leaf_sos_member, [0x95; 32]),
+        ] {
+            let own_id = *app.node.identity().node_id();
+            let mut gm = GroupChannel::<16>::new(gid, GroupMode::SignedSenderKeys, None).unwrap();
+            gm.allow_member(v_nid).unwrap();
+            gm.allow_member(m_nid).unwrap();
+            gm.allow_member(l_nid).unwrap();
+            gm.set_sender_chain(own_id, own_ck).unwrap();
+            gm.set_sender_chain_with_epoch(v_nid, ep, ck_s, root)
+                .unwrap();
+            let _ = app.node.install_group(gm).unwrap();
+        }
+    }
+    for app in [&mut member, &mut leaf_sos_member] {
+        app.node
+            .keystore_mut()
+            .pin_peer(
+                v_nid,
+                *victim.node.identity().ed_pub(),
+                *victim.node.identity().x_pub(),
+            )
+            .unwrap();
+    }
+
+    // Establish Private DM session between `member` and `victim`.
+    {
+        let mut hi = NoiseHandshake::new(
+            member.node.identity(),
+            v_nid,
+            *victim.node.identity().ed_pub(),
+            *victim.node.identity().x_pub(),
+            true,
+            [0x96; 32],
+            None,
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new(
+            victim.node.identity(),
+            m_nid,
+            *member.node.identity().ed_pub(),
+            *member.node.identity().x_pub(),
+            false,
+            [0x97; 32],
+            None,
+        )
+        .unwrap();
+        let mut m1 = [0u8; 160];
+        let m1_l = hi.write_msg1(&[], &mut m1).unwrap();
+        let mut pt = [0u8; 32];
+        hr.read_msg1(&m1[..m1_l], &mut pt).unwrap();
+        let mut m2 = [0u8; 96];
+        let (m2_l, sr) = hr.write_msg2(&[], &mut m2).unwrap();
+        let (_, si) = hi.read_msg2(&m2[..m2_l], &mut pt).unwrap();
+        member.node.install_dm_session_at(v_nid, si, 5_000).unwrap();
+        victim.node.install_dm_session_at(m_nid, sr, 5_000).unwrap();
+    }
+
+    v_sh.now.set(10_000);
+    m_sh.now.set(10_000);
+    l_sh.now.set(10_000);
+    victim.poll();
+    member.poll();
+    leaf_sos_member.poll();
+    let _ = take_tx(&v_sh);
+    let _ = take_tx(&m_sh);
+    let _ = take_tx(&l_sh);
+
+    // Victim activates SOS -> emits Notice (`seq = 1`) on BOTH group 0 and group 1!
+    assert!(victim.arm_sos_countdown(false, 10_000));
+    v_sh.now.set(20_500);
+    victim.poll();
+    v_sh.now.set(20_600);
+    victim.poll();
+    v_sh.now.set(20_800);
+    victim.poll();
+    let v_open_pub = *victim.open_identity.as_ref().unwrap().open_pub();
+    let v_inc = victim.open_sos.persisted_state().incident_id;
+
+    // Build exact Notice (`seq = 1`) frames for g0 and g1 (from victim's two groups).
+    let build_notice = |v: &mut A, gidx: usize, kind: SosGroupNoticeKind, seq: u16| {
+        let mut cbor = [0u8; 112];
+        let clen = SosGroupNotice {
+            kind,
+            incident_id: v_inc,
+            open_pub: v_open_pub,
+            seq,
+            secs_since_activation: 10,
+            expiry_secs: 21_600,
+            off_home: true,
+            position: None,
+        }
+        .encode_cbor(&mut cbor)
+        .unwrap();
+        let mut wire = [0u8; LORA_MAX_FRAME_LEN];
+        let wlen = v
+            .node
+            .send_group(gidx, &cbor[..clen], 3, false, &mut wire)
+            .unwrap();
+        wire[..wlen].to_vec()
+    };
+
+    let n_g0 = build_notice(&mut victim, 0, SosGroupNoticeKind::Notice, 10);
+    let n_g1 = build_notice(&mut victim, 1, SosGroupNoticeKind::Notice, 10);
+
+    // 1. Deliver g0 Notice to Leaf `member` at t = 25_000 and inspect queued `GROUP_SOS_PASS` slot
+    //    BEFORE it drains!
+    *m_sh.rx.borrow_mut() = n_g0.clone();
+    m_sh.irq.set(0x0002);
+    m_sh.dio1.set(true);
+    m_sh.now.set(25_000);
+    member.poll();
+    let pass_slot = member
+        .tx_queue
+        .iter()
+        .find(|s| s.used && s.tag == "GROUP_SOS_PASS")
+        .expect(
+            "Leaf member must enqueue GROUP_SOS_PASS with CSMA jitter (not 0 ms immediate drain)",
+        );
+    assert_eq!(
+        pass_slot.tx_class,
+        TxClass::Relay,
+        "v2 item 1: GROUP_SOS_PASS MUST be TxClass::Relay (respecting 70% relay share, never 30% local)"
+    );
+    assert!(
+        pass_slot.send_at_ms >= 25_200 && pass_slot.send_at_ms <= 26_000,
+        "v2 item 1: GROUP_SOS_PASS must carry 200..900 ms CSMA jitter, got send_at_ms={}",
+        pass_slot.send_at_ms
+    );
+    let pass_hdr =
+        FrameHeader::decode(&pass_slot.buf[..pass_slot.len], LORA_MAX_FRAME_LEN).unwrap();
+    assert_eq!(
+        pass_hdr.relay_id,
+        node_handle(&m_nid),
+        "v2 item 1: GROUP_SOS_PASS must stamp our own 16-bit relay_id in wire bytes 4..6"
+    );
+
+    // 2. Deliver g1 Notice (same victim + same incident_id!) 50 ms later -> MUST dedup onto the
+    //    SAME single hold slot, raise ZERO second alarm, and queue ZERO second GROUP_SOS_PASS!
+    *m_sh.rx.borrow_mut() = n_g1;
+    m_sh.irq.set(0x0002);
+    m_sh.dio1.set(true);
+    m_sh.now.set(25_050);
+    member.poll();
+    assert_eq!(
+        member.sos_group_alarm_count(),
+        1,
+        "v2 item 2: shared 2-group Notice for same incident must sound ONLY 1 alarm"
+    );
+    let active_slots = member
+        .sos_group
+        .holds
+        .iter()
+        .filter(|e| e.is_active() && !e.is_tombstone())
+        .count();
+    assert_eq!(
+        active_slots, 1,
+        "v2 item 2: shared 2-group Notice must consume ONLY 1 hold slot (not both!)"
+    );
+    let pass_count = member
+        .tx_queue
+        .iter()
+        .filter(|s| s.used && s.tag == "GROUP_SOS_PASS")
+        .count();
+    assert_eq!(
+        pass_count, 1,
+        "v2 item 2: shared 2-group Notice must enqueue ONLY 1 GROUP_SOS_PASS"
+    );
+
+    // 3. Leaf-forced guard: when `leaf_sos_member` has its own active SOS (`is_leaf_forced()`),
+    //    receiving `n_g0` MUST NOT enqueue `GROUP_SOS_PASS`!
+    assert!(leaf_sos_member.arm_sos_countdown(false, 10_000));
+    l_sh.now.set(20_500);
+    leaf_sos_member.poll();
+    assert!(leaf_sos_member.open_sos.is_leaf_forced());
+    *l_sh.rx.borrow_mut() = n_g0;
+    l_sh.irq.set(0x0002);
+    l_sh.dio1.set(true);
+    l_sh.now.set(25_000);
+    leaf_sos_member.poll();
+    assert!(
+        !leaf_sos_member
+            .tx_queue
+            .iter()
+            .any(|s| s.used && s.tag == "GROUP_SOS_PASS"),
+        "v2 item 1: active SOS originator under is_leaf_forced() MUST NOT enqueue GROUP_SOS_PASS"
+    );
+
+    // 4. Shared 2-group Heartbeat DM release cap (`§5.5` rule 3):
+    //    Hold 2 DMs on `member` -> receive Heartbeat `seq = 11` on g0 AND g1 -> MUST release
+    //    EXACTLY ONE held DM (`held_dm_count_for == 1`, NOT 0!).
+    // Drain pass-on & exit R4 so member is back on G1 home cleanly.
+    for step in 1..=6u64 {
+        m_sh.now.set(25_050 + step * 300);
+        member.poll();
+        let _ = take_tx(&m_sh);
+    }
+    m_sh.now.set(340_000);
+    member.poll();
+    assert!(!member.is_r4_targeted_listen_active());
+    assert!(member.send_dm_to(v_nid, "TWO_GRP_DM_1", 341_000));
+    assert!(member.send_dm_to(v_nid, "TWO_GRP_DM_2", 341_100));
+    assert_eq!(member.node.held_dm_count_for(&v_nid), 2);
+
+    let hb_g0 = build_notice(&mut victim, 0, SosGroupNoticeKind::Heartbeat, 11);
+    let hb_g1 = build_notice(&mut victim, 1, SosGroupNoticeKind::Heartbeat, 11);
+    for (t, f) in [(342_000u64, hb_g0), (342_200u64, hb_g1)] {
+        *m_sh.rx.borrow_mut() = f;
+        m_sh.irq.set(0x0002);
+        m_sh.dio1.set(true);
+        m_sh.now.set(t);
+        member.poll();
+    }
+    assert_eq!(
+        member.node.held_dm_count_for(&v_nid),
+        1,
+        "v2 item 2: 2-group Heartbeat with same seq MUST release at most ONE held DM per heartbeat window"
+    );
+    assert!(
+        member.sos_group.holds[0].has_hb_seen() && member.sos_group.holds[0].last_hb_seq6() == 11,
+        "v2 item 2: hold entry must record seen heartbeat seq6 for cross-group dedup"
+    );
+
+    // 5. StandDown received ONLY on g1 (g0 dropped) MUST clear & tombstone hold across BOTH groups,
+    //    release the remaining held DM, AND reject a subsequent replay on g0!
+    let sd_g1 = build_notice(&mut victim, 1, SosGroupNoticeKind::StandDown, 12);
+    *m_sh.rx.borrow_mut() = sd_g1;
+    m_sh.irq.set(0x0002);
+    m_sh.dio1.set(true);
+    m_sh.now.set(345_000);
+    member.poll();
+    assert!(
+        !member.has_sos_group_hold_for(&v_nid, 345_000),
+        "v2 item 2: StandDown on g1 alone must clear X's cross-group hold"
+    );
+    assert_eq!(member.node.held_dm_count_for(&v_nid), 0);
+    let replay_g0 = build_notice(&mut victim, 0, SosGroupNoticeKind::Heartbeat, 13);
+    *m_sh.rx.borrow_mut() = replay_g0;
+    m_sh.irq.set(0x0002);
+    m_sh.dio1.set(true);
+    m_sh.now.set(346_000);
+    member.poll();
+    assert!(
+        !member.has_sos_group_hold_for(&v_nid, 346_000),
+        "v2 item 2: g1 StandDown tombstone MUST reject replayed g0 Heartbeat for same incident"
+    );
+}

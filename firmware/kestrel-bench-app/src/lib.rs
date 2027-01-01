@@ -2316,8 +2316,10 @@ const HOLD_FLAG_TOMBSTONE: u8 = 1 << 1;
 const HOLD_FLAG_ALARMED: u8 = 1 << 2;
 const HOLD_FLAG_OFF_HOME: u8 = 1 << 3;
 const HOLD_FLAG_RESHARED: u8 = 1 << 4;
+const HOLD_FLAG_HB_SEEN: u8 = 1 << 5;
 
 /// Compact 32-byte member hold-table entry (`R-07 v2.1 §3.5 & §8`, `M6`).
+/// Deduplicated across shared private groups by `(sender_id, incident_id)`.
 #[derive(Clone, Copy)]
 struct SosGroupHoldEntry {
     sender_id: [u8; 8],
@@ -2326,7 +2328,8 @@ struct SosGroupHoldEntry {
     expiry_ms: u32,
     listen_hour_start_s: u16,
     flags: u8,
-    group_and_listens: u8,
+    /// Bits 0..2: `listens_in_hour` (`0..=3`); bits 2..8: `last_hb_seq & 0x3F` (valid when `HOLD_FLAG_HB_SEEN`).
+    listens_and_hb_seq: u8,
 }
 
 impl SosGroupHoldEntry {
@@ -2338,7 +2341,7 @@ impl SosGroupHoldEntry {
             expiry_ms: 0,
             listen_hour_start_s: 0,
             flags: 0,
-            group_and_listens: 0,
+            listens_and_hb_seq: 0,
         }
     }
 
@@ -2354,16 +2357,25 @@ impl SosGroupHoldEntry {
         (self.flags & HOLD_FLAG_OFF_HOME) != 0
     }
 
-    const fn group_idx(&self) -> u8 {
-        self.group_and_listens & 0x0F
+    const fn has_hb_seen(&self) -> bool {
+        (self.flags & HOLD_FLAG_HB_SEEN) != 0
     }
 
     const fn listens_in_hour(&self) -> u8 {
-        self.group_and_listens >> 4
+        self.listens_and_hb_seq & 0x03
     }
 
-    fn set_group_and_listens(&mut self, group_idx: u8, listens: u8) {
-        self.group_and_listens = (group_idx & 0x0F) | ((listens.min(15)) << 4);
+    fn set_listens_in_hour(&mut self, listens: u8) {
+        self.listens_and_hb_seq = (self.listens_and_hb_seq & 0xFC) | (listens.min(3) & 0x03);
+    }
+
+    const fn last_hb_seq6(&self) -> u8 {
+        self.listens_and_hb_seq >> 2
+    }
+
+    fn set_hb_seq6(&mut self, seq6: u8) {
+        self.flags |= HOLD_FLAG_HB_SEEN;
+        self.listens_and_hb_seq = (self.listens_and_hb_seq & 0x03) | ((seq6 & 0x3F) << 2);
     }
 }
 
@@ -19414,7 +19426,6 @@ impl<
         if !entry.is_active() || entry.is_tombstone() {
             return false;
         }
-        let g_idx = entry.group_idx();
         let elapsed_s = now_s.wrapping_sub(entry.listen_hour_start_s);
         let listens = if entry.listens_in_hour() == 0 || elapsed_s >= 3_600 {
             entry.listen_hour_start_s = now_s;
@@ -19425,7 +19436,7 @@ impl<
         if listens >= SOS_GROUP_R4_MAX_LISTENS_PER_HOUR {
             return false;
         }
-        entry.set_group_and_listens(g_idx, listens.saturating_add(1));
+        entry.set_listens_in_hour(listens.saturating_add(1));
 
         // M5: Receiver derives the rendezvous preset from its OWN region, never from the notice,
         // and tunes strictly receive-only without boosting operator TX power.
@@ -19701,7 +19712,7 @@ impl<
                         self.sos_group.deadline_ms =
                             now_u32.wrapping_add(SOS_GROUP_RESCUE_YIELD_MS);
                     } else if self.sos_group.is_off_home() {
-                        if self.restore_home_lora_cfg(now) {
+                        if self.radio_ready && self.restore_home_lora_cfg(now) {
                             let _ = self
                                 .send_sos_group_notice_to_mask(SosGroupNoticeKind::Heartbeat, now);
                             self.sos_group.phase = SOS_GROUP_PHASE_HB_LISTEN;
@@ -19723,8 +19734,10 @@ impl<
                     return;
                 }
                 if wrap_u32_reached(now_u32, self.sos_group.deadline_ms) {
-                    let preset = self.region.sos_rendezvous();
-                    let _ = self.ensure_sos_rendezvous_configured(preset);
+                    if self.radio_ready {
+                        let preset = self.region.sos_rendezvous();
+                        let _ = self.ensure_sos_rendezvous_configured(preset);
+                    }
                     self.sos_group.hb_index = self.sos_group.hb_index.saturating_add(1);
                     let iv = SosGroupState::next_hb_interval_ms(self.sos_group.hb_index);
                     self.sos_group.phase = SOS_GROUP_PHASE_ON_RENDEZVOUS;
@@ -19770,7 +19783,6 @@ impl<
         let Ok(open_src_id) = notice.open_src_id() else {
             return;
         };
-        let g_u8 = (group_idx.min(15)) as u8;
         let now_u32 = now as u32;
         // R-07 v2.1 §4 / §11 item 5: refuse already-expired Notice/Heartbeat frames and bound
         // hold lifetime to 24 h (86,400 s) so a buggy/malicious notice cannot pin a slot forever.
@@ -19793,28 +19805,34 @@ impl<
 
         if notice.kind == SosGroupNoticeKind::StandDown {
             // §4 needs 2 & 3: act on StandDown ONLY if signed by victim X (`src_id == sender_id`)
-            // and bound to the exact incident currently held; convert to tombstone for expiry.
-            let mut matched_idx = None;
-            for (idx, e) in self.sos_group.holds.iter_mut().enumerate() {
-                if e.is_active()
-                    && !e.is_tombstone()
-                    && e.group_idx() == g_u8
-                    && e.sender_id == src_id
-                    && e.incident_id == notice.incident_id
-                {
-                    e.flags = (e.flags & !HOLD_FLAG_ACTIVE) | HOLD_FLAG_TOMBSTONE;
-                    e.expiry_ms = expiry_ms;
-                    matched_idx = Some(idx);
-                    break;
+            // and bound to the exact incident currently held (across all shared private groups);
+            // convert to tombstone for expiry.
+            let mut matched = false;
+            for idx in 0..SOS_GROUP_MAX_HOLD_ENTRIES {
+                let hit = self.sos_group.holds.get_mut(idx).is_some_and(|e| {
+                    if e.is_active()
+                        && !e.is_tombstone()
+                        && e.sender_id == src_id
+                        && e.incident_id == notice.incident_id
+                    {
+                        e.flags = (e.flags & !HOLD_FLAG_ACTIVE) | HOLD_FLAG_TOMBSTONE;
+                        e.expiry_ms = expiry_ms;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if hit {
+                    matched = true;
+                    if self.sos_group.r4_entry_idx == idx as u8 {
+                        self.exit_r4_targeted_listen(now);
+                    }
+                    if self.sos_group.r4_pending_idx == idx as u8 {
+                        self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
+                    }
                 }
             }
-            if let Some(idx) = matched_idx {
-                if self.sos_group.r4_entry_idx == idx as u8 {
-                    self.exit_r4_targeted_listen(now);
-                }
-                if self.sos_group.r4_pending_idx == idx as u8 {
-                    self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
-                }
+            if matched {
                 let _ = self.node.release_all_held_dms_for_peer(&src_id, now);
                 self.set_headline("GROUP SOS CLEAR");
                 self.set_last_msg(src_str);
@@ -19829,10 +19847,10 @@ impl<
             return;
         }
 
-        // Reject replayed Notice/Heartbeat for an already-tombstoned incident (M6 / §4 need 3).
+        // Reject replayed Notice/Heartbeat for an already-tombstoned incident across all shared
+        // private groups (M6 / §4 need 3).
         if self.sos_group.holds.iter().any(|e| {
             e.is_tombstone()
-                && e.group_idx() == g_u8
                 && e.sender_id == src_id
                 && e.incident_id == notice.incident_id
                 && !wrap_u32_reached(now_u32, e.expiry_ms)
@@ -19840,12 +19858,13 @@ impl<
             return;
         }
 
-        // M6: One live slot per `(group, sender)`, bounded to 2 entries.
+        // M6: One live slot per victim `sender_id` across all shared private groups, bounded to 2
+        // entries so two shared groups with the same victim never double-consume hold slots.
         let slot_idx = self
             .sos_group
             .holds
             .iter()
-            .position(|e| e.is_active() && e.group_idx() == g_u8 && e.sender_id == src_id)
+            .position(|e| e.is_active() && e.sender_id == src_id)
             .or_else(|| {
                 self.sos_group
                     .holds
@@ -19855,11 +19874,11 @@ impl<
             .or_else(|| self.sos_group.holds.iter().position(|e| e.is_tombstone()))
             .unwrap_or(0);
 
-        let (is_new_incident, needs_reshare) =
+        let hb_seq6 = (notice.seq & 0x3F) as u8;
+        let (is_new_incident, needs_reshare, is_dup_hb) =
             if let Some(e) = self.sos_group.holds.get_mut(slot_idx) {
                 let same_inc = e.is_active()
                     && !e.is_tombstone()
-                    && e.group_idx() == g_u8
                     && e.sender_id == src_id
                     && e.incident_id == notice.incident_id;
                 if same_inc {
@@ -19870,7 +19889,13 @@ impl<
                     } else {
                         e.flags &= !HOLD_FLAG_OFF_HOME;
                     }
-                    (false, false)
+                    let dup_hb = notice.kind == SosGroupNoticeKind::Heartbeat
+                        && e.has_hb_seen()
+                        && e.last_hb_seq6() == hb_seq6;
+                    if notice.kind == SosGroupNoticeKind::Heartbeat && !dup_hb {
+                        e.set_hb_seq6(hb_seq6);
+                    }
+                    (false, false, dup_hb)
                 } else {
                     let mut fl = HOLD_FLAG_ACTIVE | HOLD_FLAG_ALARMED;
                     if notice.off_home {
@@ -19880,10 +19905,18 @@ impl<
                         && !via_ble
                         && !self.ble_only
                         && self.region_configured
+                        && !self.open_sos.is_leaf_forced()
+                        && !self.open_sos.is_distress_active()
                         && hop_limit > 0;
                     if reshare || already_relayed {
                         fl |= HOLD_FLAG_RESHARED;
                     }
+                    let listens_and_hb_seq = if notice.kind == SosGroupNoticeKind::Heartbeat {
+                        fl |= HOLD_FLAG_HB_SEEN;
+                        hb_seq6 << 2
+                    } else {
+                        0
+                    };
                     *e = SosGroupHoldEntry {
                         sender_id: src_id,
                         incident_id: notice.incident_id,
@@ -19891,9 +19924,9 @@ impl<
                         expiry_ms,
                         listen_hour_start_s: ((now / 1_000) & 0xFFFF) as u16,
                         flags: fl,
-                        group_and_listens: g_u8 & 0x0F,
+                        listens_and_hb_seq,
                     };
-                    (true, reshare)
+                    (true, reshare, false)
                 }
             } else {
                 return;
@@ -19918,7 +19951,10 @@ impl<
         );
 
         // R-07 v2.1 §3.1 member pass-on once: preserve victim's Ed25519 signature by forwarding the
-        // raw Mode A frame with `hop_limit - 1` when KestrelNode did not already queue a relay.
+        // raw Mode A frame with `hop_limit - 1` and our 16-bit `relay_id` when KestrelNode did not
+        // already queue a relay. Queue under `TxClass::Relay` (respecting the 70% relay budget and
+        // never eating the 30% local reserve) with 200–900 ms random CSMA jitter to clear the ACK
+        // quiet gap and avoid synchronous collisions among sibling Leaf members.
         if needs_reshare && raw_frame.len() <= LORA_MAX_FRAME_LEN && !raw_frame.is_empty() {
             let mut fwd = [0u8; LORA_MAX_FRAME_LEN];
             if let Some(dst) = fwd.get_mut(..raw_frame.len()) {
@@ -19927,13 +19963,30 @@ impl<
                 if let Some(b0) = dst.first_mut() {
                     *b0 = (*b0 & 0xF0) | (new_hl & 0x0F);
                 }
-                let _ = self.enqueue_tx(dst, now, "GROUP_SOS_PASS");
+                if let Some(rel) = dst.get_mut(4..6) {
+                    let h = kestrel_core::wire::node_handle(self.node.identity().node_id())
+                        .to_le_bytes();
+                    rel.copy_from_slice(&h);
+                }
+                let mut jb = [0u8; 2];
+                let jitter_ms = if self.rng.fill_bytes(&mut jb).is_ok() {
+                    200 + u64::from(u16::from_le_bytes(jb) % 700)
+                } else {
+                    450
+                };
+                let _ = self.enqueue_tx_class(
+                    dst,
+                    now.saturating_add(jitter_ms),
+                    "GROUP_SOS_PASS",
+                    TxClass::Relay,
+                );
             }
         }
 
         // R-07 v2.2 §5.5 & v2.3 §1–2: On verified Heartbeat from an off-home victim, release at
-        // most ONE held ordinary DM with 0–2 s random jitter inside the victim's 10 s listen.
-        if notice.kind == SosGroupNoticeKind::Heartbeat && notice.off_home {
+        // most ONE held ordinary DM per heartbeat window (`!is_dup_hb`) with 0–2 s random jitter
+        // inside the victim's 10 s listen.
+        if notice.kind == SosGroupNoticeKind::Heartbeat && notice.off_home && !is_dup_hb {
             let mut rb = [0u8; 2];
             let jitter = if self.rng.fill_bytes(&mut rb).is_ok() {
                 u64::from(u16::from_le_bytes(rb) % 2_000)
@@ -19947,8 +20000,9 @@ impl<
 
         // R-07 v2.1 §3.5 R4 targeted listen: off-home member tunes receive-only to its own
         // region's rendezvous for up to 302 s (max 3 listens/incident/hour), letting any pass-on
-        // drain on home first.
-        if self.home_differs_from_rendezvous()
+        // drain on home first. Skip duplicate Notice/Heartbeat copies from a second shared group.
+        if (is_new_incident || (notice.kind == SosGroupNoticeKind::Heartbeat && !is_dup_hb))
+            && self.home_differs_from_rendezvous()
             && !self.open_sos.is_distress_active()
             && !self.rescue_attempt.rf_stay_off_home
             && !self.sos_group.is_r4_listen_active()
