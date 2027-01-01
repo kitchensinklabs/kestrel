@@ -3474,6 +3474,8 @@ pub struct BenchApp<
     open_interrogate_used_ms: u64,
     open_rec_state: u8,
     open_rec_mint_slot: u8,
+    /// Latest local battery reading (`0..=100`, or `0xFF` when unknown).
+    local_batt_pct: u8,
     last_open_rot_tick_ms: u64,
     cancel_rf_target: Option<CancelRfTarget>,
     pre_sos_lora_restore: Option<(i8, u16)>,
@@ -3902,6 +3904,7 @@ impl<
             open_interrogate_used_ms: 0,
             open_rec_state: 0,
             open_rec_mint_slot: ((boot_ms / 100).wrapping_sub(1) & 0xFF) as u8,
+            local_batt_pct: 0xFF,
             last_open_rot_tick_ms: boot_ms,
             cancel_rf_target: None,
             pre_sos_lora_restore: None,
@@ -5812,6 +5815,19 @@ impl<
             cfg!(feature = "insecure-bench-group"),
             cfg!(feature = "debug-plaintext-cli")
         );
+    }
+
+    /// Update local battery percentage (`0..=100`, or `0xFF` when unknown) and sync low-battery
+    /// handshake check throttling (`< 20%` or `open_sos.is_battery_critical()` drops the pinned
+    /// regular-DM check lane from `16/s` to `4/s` while keeping SOS rescue at `8/s`).
+    pub fn set_local_battery_pct(&mut self, batt_pct: u8) {
+        self.local_batt_pct = batt_pct;
+        self.sync_handshake_low_battery();
+    }
+
+    fn sync_handshake_low_battery(&mut self) {
+        let low = self.local_batt_pct < 20 || self.open_sos.is_battery_critical();
+        self.node.set_handshake_low_battery(low);
     }
 
     /// Mutable access to the underlying radio bus (e.g. for shared I2C touch/expander polling).
@@ -12629,7 +12645,7 @@ impl<
 
         if stage == HS_STAGE_MSG1 {
             // Jamming guard: reject truncated Msg1 frames before spending a pre-decrypt rate-limiter
-            // slot so 27-byte junk frames cannot exhaust `allow_handshake`.
+            // slot so 27-byte junk frames cannot exhaust handshake checks.
             if msg.len() < kestrel_core::noise::NOISE_IK_MSG1_MIN_LEN {
                 return;
             }
@@ -12644,15 +12660,24 @@ impl<
                 );
                 return;
             }
-            // RFC-0003 §3.1: enforce handshake X25519 DoS rate limiter.
-            if !self.node.allow_handshake(hdr.src_id, now) {
+            // Zero-crypto pre-checks BEFORE touching any rate-limiter bucket (Option B):
+            // 1. Unknown `src_id` cannot run Noise_IK anyway (`need_beacon_first`) and emits zero
+            //    on-air TX, identical to a failed AEAD from a pinned `src_id`.
+            // 2. Replayed `(epoch, seq)` and low-order ephemeral `re` reject cheaply without
+            //    consuming any X25519 check token.
+            let Some((peer, pinned_slot)) = self
+                .node
+                .keystore()
+                .get_with_pinned_slot(&hdr.src_id)
+                .map(|(p, slot)| (*p, slot))
+            else {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL DROP] reason=HandshakeRateLimit src={}",
+                    "[KESTREL HS_ERR] unknown_peer={} (need_beacon_first)",
                     src_str
                 );
                 return;
-            }
+            };
             // Security (KST-08, KA-11): Check persisted 32-entry per-peer replay table for Msg1.
             if self.node.check_peer_replay(hdr.src_id, hdr.epoch, hdr.seq)
                 == kestrel_core::replay::ReplayVerdict::RejectReplay
@@ -12665,14 +12690,27 @@ impl<
                 );
                 return;
             }
-            let Some(peer) = self.node.keystore().get(&hdr.src_id).copied() else {
+            let mut re_check = [0u8; 32];
+            if let Some(re_slice) = msg.get(..32) {
+                re_check.copy_from_slice(re_slice);
+                if kestrel_core::crypto::is_low_order_x25519(&re_check) {
+                    return;
+                }
+            }
+            // Option B: lane-isolated pre-AEAD single-DH check bucket (Pinned+per-slot / Observed /
+            // per-BLE-slot), throttled on low battery (`< 20%` or `battery_critical`).
+            self.sync_handshake_low_battery();
+            if !self
+                .node
+                .allow_dm_handshake_check(pinned_slot, ble_slot, now)
+            {
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL HS_ERR] unknown_peer={} (need_beacon_first)",
+                    "[KESTREL DROP] reason=HandshakeRateLimit src={}",
                     src_str
                 );
                 return;
-            };
+            }
             let mut e_priv = [0u8; 32];
             if self.rng.fill_bytes(&mut e_priv).is_err() {
                 return;
@@ -12695,8 +12733,8 @@ impl<
             // Security (`KA-11`, `KA-45`): bind immutable frame header `frame[6..26]` (including
             // `epoch` and `seq`) into Noise_IK handshake hash so an A2 replayer cannot rewrite
             // `(epoch, seq)` on a recorded Msg1 to bypass the replay watermark!
-            // Verify Msg1 AEAD BEFORE touching `PostSosDmWindow` so unauthenticated spoofing of
-            // an honest rescuer's `src_id` can NEVER occupy a pending slot or trigger a cooldown.
+            // Verify Msg1 AEAD BEFORE touching `PostSosDmWindow` or accepted-handshake cap so
+            // forged junk emits zero TX and never burns accepted-handshake / Msg2 TX slots.
             if hs.read_msg1_bound(imm_hdr, msg, &mut pt).is_err() {
                 e_priv.zeroize();
                 self.node.record_handshake_error();
@@ -12708,6 +12746,15 @@ impl<
                 return;
             }
             e_priv.zeroize();
+            // Post-AEAD RFC-0003 §3.1 accepted-handshake / Msg2 TX cap (`4/s` global).
+            if !self.node.allow_dm_handshake_accept(now) {
+                let _ = writeln!(
+                    ConsoleWriter(&mut self.console),
+                    "[KESTREL DROP] reason=HandshakeRateLimit src={}",
+                    src_str
+                );
+                return;
+            }
 
             // KC-47: Simultaneous pairing tie-breaker across both owner and recovery handshake
             // slots. If both sides initiated Msg1 within one RTT, compare NodeIds deterministically:
@@ -20984,16 +21031,8 @@ impl<
             None
         };
 
-        // Pre-auth X25519 DoS ceiling: global unknown cap ONLY (never burns per-source 10 s bucket
-        // pre-auth so a spoofer forging `src_id = honest_sar_id` cannot lock out the rescuer).
-        if !self.node.allow_open_rescue_global_handshake(now) {
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL DROP] reason=HandshakeRateLimit type=OpenRescue src={}",
-                src_str
-            );
-            return true;
-        }
+        // Zero-crypto pre-checks BEFORE touching the dedicated rescue lane:
+        // reject replays and low-order ephemeral `re` without spending a rescue check token.
         if self.node.check_peer_replay(hdr.src_id, hdr.epoch, hdr.seq)
             == kestrel_core::replay::ReplayVerdict::RejectReplay
         {
@@ -21002,6 +21041,23 @@ impl<
                 "[KESTREL DROP] reason=Replay type=OpenRescue src={} hops={}",
                 src_str,
                 hops_taken
+            );
+            return true;
+        }
+        let mut re_check = [0u8; 32];
+        if let Some(re_slice) = msg.get(..32) {
+            re_check.copy_from_slice(re_slice);
+            if kestrel_core::crypto::is_low_order_x25519(&re_check) {
+                return true;
+            }
+        }
+        // Option B: dedicated open-rescue LoRa check lane (`8/s`, never shared with regular DM
+        // lanes and never low-battery throttled; BLE rescue meters in its own BLE slot).
+        if !self.node.allow_open_rescue_handshake_check(ble_slot, now) {
+            let _ = writeln!(
+                ConsoleWriter(&mut self.console),
+                "[KESTREL DROP] reason=HandshakeRateLimit type=OpenRescue src={}",
+                src_str
             );
             return true;
         }

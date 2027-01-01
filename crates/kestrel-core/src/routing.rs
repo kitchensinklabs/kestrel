@@ -3515,6 +3515,271 @@ impl<const MAX_SOURCES: usize> HandshakeRateLimiter<MAX_SOURCES> {
     }
 }
 
+/// Number of BLE piconet slots isolated in [`HandshakeAdmissionLimiter`].
+pub const HANDSHAKE_BLE_SLOTS: usize = 4;
+
+/// Compact integer millisecond smooth token bucket (`16 B`, zero-heap, zero-float).
+#[derive(Clone, Copy, Debug)]
+struct SmoothTokenBucket {
+    last_refill_ms: u64,
+    rem_ms: u16,
+    tokens: u8,
+    initialized: bool,
+}
+
+impl SmoothTokenBucket {
+    const fn empty() -> Self {
+        Self {
+            last_refill_ms: 0,
+            rem_ms: 0,
+            tokens: 0,
+            initialized: false,
+        }
+    }
+
+    fn refill(&mut self, now_ms: u64, refill_interval_ms: u16, burst: u8) {
+        if burst == 0 || refill_interval_ms == 0 {
+            self.tokens = 0;
+            self.rem_ms = 0;
+            return;
+        }
+        if !self.initialized {
+            self.initialized = true;
+            self.last_refill_ms = now_ms;
+            self.tokens = burst;
+            self.rem_ms = 0;
+            return;
+        }
+        if self.tokens > burst {
+            self.tokens = burst;
+        }
+        let elapsed = now_ms.saturating_sub(self.last_refill_ms);
+        if elapsed == 0 {
+            return;
+        }
+        self.last_refill_ms = now_ms;
+        let interval = u64::from(refill_interval_ms);
+        let total = elapsed.saturating_add(u64::from(self.rem_ms));
+        let added = total / interval;
+        if added > 0 {
+            let add_u8 = if added >= u64::from(burst) {
+                burst
+            } else {
+                added as u8
+            };
+            self.tokens = self.tokens.saturating_add(add_u8).min(burst);
+            self.rem_ms = if self.tokens >= burst {
+                0
+            } else {
+                (total % interval) as u16
+            };
+        } else {
+            self.rem_ms = total as u16;
+        }
+    }
+
+    fn try_take(&mut self, now_ms: u64, refill_interval_ms: u16, burst: u8) -> bool {
+        self.refill(now_ms, refill_interval_ms, burst);
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
+    }
+}
+
+/// Option B lane-isolated handshake admission limiter (`RFC-0003 §3.1` + `§6.4`).
+///
+/// Decouples cheap pre-AEAD single-DH check budgets (smooth token buckets, isolated across
+/// Rescue / Pinned+per-slot / Observed / per-BLE-slot) from the post-AEAD `4/s` accepted-handshake
+/// / Msg2 TX cap so full-length (`>= 96 B`) junk floods cannot starve pinned friends or SOS
+/// rescuers, while throttling the pinned LoRa check lane from `16/s` to `4/s` below 20% battery.
+#[derive(Clone)]
+pub struct HandshakeAdmissionLimiter<const MAX_PINNED: usize> {
+    accepted_window_start_ms: u64,
+    accepted_count: u16,
+    max_accepted_per_sec: u16,
+    low_battery: bool,
+    pinned_global: SmoothTokenBucket,
+    observed_global: SmoothTokenBucket,
+    rescue_global: SmoothTokenBucket,
+    ble_slots: [SmoothTokenBucket; HANDSHAKE_BLE_SLOTS],
+    pinned_peers: [SmoothTokenBucket; MAX_PINNED],
+}
+
+impl<const MAX_PINNED: usize> HandshakeAdmissionLimiter<MAX_PINNED> {
+    /// Normal-battery pinned LoRa pre-AEAD check refill interval (`62 ms` ≈ `16/s`, burst `4`).
+    pub const PINNED_GLOBAL_INTERVAL_MS: u16 = 62;
+    /// Normal-battery pinned LoRa global burst capacity.
+    pub const PINNED_GLOBAL_BURST: u8 = 4;
+    /// Normal-battery per-pinned-slot LoRa check refill interval (`125 ms` = `8/s`, burst `4`).
+    pub const PINNED_PEER_INTERVAL_MS: u16 = 125;
+    /// Normal-battery per-pinned-slot LoRa burst capacity.
+    pub const PINNED_PEER_BURST: u8 = 4;
+    /// Low-battery (`< 20%` / battery-critical) pinned LoRa global interval (`250 ms` = `4/s`).
+    pub const PINNED_LOW_BATT_GLOBAL_INTERVAL_MS: u16 = 250;
+    /// Low-battery pinned LoRa global burst capacity.
+    pub const PINNED_LOW_BATT_GLOBAL_BURST: u8 = 2;
+    /// Low-battery per-pinned-slot LoRa interval (`500 ms` = `2/s`, burst `2`).
+    pub const PINNED_LOW_BATT_PEER_INTERVAL_MS: u16 = 500;
+    /// Low-battery per-pinned-slot LoRa burst capacity.
+    pub const PINNED_LOW_BATT_PEER_BURST: u8 = 2;
+    /// Observed (unpinned beacon-learned) LoRa check interval (`250 ms` = `4/s`, burst `2`).
+    pub const OBSERVED_INTERVAL_MS: u16 = 250;
+    /// Observed LoRa burst capacity.
+    pub const OBSERVED_BURST: u8 = 2;
+    /// Dedicated SOS open-rescue LoRa check interval (`125 ms` = `8/s`, burst `4`; never low-batt throttled).
+    pub const RESCUE_INTERVAL_MS: u16 = 125;
+    /// Dedicated SOS open-rescue LoRa burst capacity.
+    pub const RESCUE_BURST: u8 = 4;
+    /// Per-BLE-slot pre-AEAD check interval (`250 ms` = `4/s`, burst `2`), isolated from LoRa.
+    pub const BLE_SLOT_INTERVAL_MS: u16 = 250;
+    /// Per-BLE-slot burst capacity.
+    pub const BLE_SLOT_BURST: u8 = 2;
+    /// Post-AEAD accepted regular DM handshake / Msg2 TX ceiling (`4/s` global, `RFC-0003 §3.1`).
+    pub const MAX_ACCEPTED_PER_SEC: u16 = 4;
+
+    /// Construct with RFC-0003 / Option B defaults.
+    #[must_use]
+    pub const fn rfc_default() -> Self {
+        Self {
+            accepted_window_start_ms: 0,
+            accepted_count: 0,
+            max_accepted_per_sec: Self::MAX_ACCEPTED_PER_SEC,
+            low_battery: false,
+            pinned_global: SmoothTokenBucket::empty(),
+            observed_global: SmoothTokenBucket::empty(),
+            rescue_global: SmoothTokenBucket::empty(),
+            ble_slots: [SmoothTokenBucket::empty(); HANDSHAKE_BLE_SLOTS],
+            pinned_peers: [SmoothTokenBucket::empty(); MAX_PINNED],
+        }
+    }
+
+    /// All-zero `const` constructor paired with [`Self::configure_rfc_default`] to avoid `.rodata`
+    /// initializer bloat in embedded flash.
+    #[must_use]
+    pub const fn new_zeroed() -> Self {
+        Self {
+            accepted_window_start_ms: 0,
+            accepted_count: 0,
+            max_accepted_per_sec: 0,
+            low_battery: false,
+            pinned_global: SmoothTokenBucket::empty(),
+            observed_global: SmoothTokenBucket::empty(),
+            rescue_global: SmoothTokenBucket::empty(),
+            ble_slots: [SmoothTokenBucket::empty(); HANDSHAKE_BLE_SLOTS],
+            pinned_peers: [SmoothTokenBucket::empty(); MAX_PINNED],
+        }
+    }
+
+    /// Apply RFC-0003 / Option B defaults after [`Self::new_zeroed`].
+    pub fn configure_rfc_default(&mut self) {
+        self.max_accepted_per_sec = Self::MAX_ACCEPTED_PER_SEC;
+    }
+
+    /// Toggle low-battery mode (`< 20%` or `battery_critical`), slowing the pinned LoRa check
+    /// lane from `16/s` (per-slot `8/s`) to `4/s` (per-slot `2/s`) without slowing SOS rescue.
+    pub fn set_low_battery(&mut self, low: bool) {
+        self.low_battery = low;
+    }
+
+    /// Current low-battery throttling state.
+    #[must_use]
+    pub const fn is_low_battery(&self) -> bool {
+        self.low_battery
+    }
+
+    /// Admit one pre-AEAD single-DH check for a regular `DM_HANDSHAKE` Msg1 whose `src_id` is
+    /// already present in `KeyStore`.
+    ///
+    /// - `ble_slot == Some(slot)`: meters strictly in that BLE slot's own bucket (`4/s`), isolated
+    ///   from all LoRa lanes.
+    /// - `pinned_slot == Some(slot)`: atomically requires both a per-pinned-slot token (`8/s`
+    ///   normal, `2/s` low-battery) and a pinned-global token (`16/s` normal, `4/s` low-battery)
+    ///   so spoofing Friend A never drains Friend B's global headroom.
+    /// - `pinned_slot == None` (observed peer): meters in the separate `4/s` observed lane.
+    pub fn allow_dm_check(
+        &mut self,
+        pinned_slot: Option<usize>,
+        ble_slot: Option<usize>,
+        now_ms: u64,
+    ) -> bool {
+        if let Some(slot) = ble_slot {
+            return self.ble_slots.get_mut(slot).is_some_and(|b| {
+                b.try_take(now_ms, Self::BLE_SLOT_INTERVAL_MS, Self::BLE_SLOT_BURST)
+            });
+        }
+        if let Some(slot) = pinned_slot {
+            let (g_int, g_burst, p_int, p_burst) = if self.low_battery {
+                (
+                    Self::PINNED_LOW_BATT_GLOBAL_INTERVAL_MS,
+                    Self::PINNED_LOW_BATT_GLOBAL_BURST,
+                    Self::PINNED_LOW_BATT_PEER_INTERVAL_MS,
+                    Self::PINNED_LOW_BATT_PEER_BURST,
+                )
+            } else {
+                (
+                    Self::PINNED_GLOBAL_INTERVAL_MS,
+                    Self::PINNED_GLOBAL_BURST,
+                    Self::PINNED_PEER_INTERVAL_MS,
+                    Self::PINNED_PEER_BURST,
+                )
+            };
+            self.pinned_global.refill(now_ms, g_int, g_burst);
+            if let Some(peer_b) = self.pinned_peers.get_mut(slot) {
+                peer_b.refill(now_ms, p_int, p_burst);
+                if peer_b.tokens == 0 || self.pinned_global.tokens == 0 {
+                    return false;
+                }
+                peer_b.tokens -= 1;
+                self.pinned_global.tokens -= 1;
+                return true;
+            }
+            if self.pinned_global.tokens == 0 {
+                return false;
+            }
+            self.pinned_global.tokens -= 1;
+            return true;
+        }
+        self.observed_global
+            .try_take(now_ms, Self::OBSERVED_INTERVAL_MS, Self::OBSERVED_BURST)
+    }
+
+    /// Admit one pre-AEAD single-DH check for an `open_x25519` post-SOS rescue Msg1.
+    ///
+    /// Uses a dedicated LoRa rescue lane (`8/s`, burst `4`) that is never shared with regular DM
+    /// lanes and never throttled on low battery. BLE rescue frames meter in their own BLE slot.
+    pub fn allow_rescue_check(&mut self, ble_slot: Option<usize>, now_ms: u64) -> bool {
+        if let Some(slot) = ble_slot {
+            return self.ble_slots.get_mut(slot).is_some_and(|b| {
+                b.try_take(now_ms, Self::BLE_SLOT_INTERVAL_MS, Self::BLE_SLOT_BURST)
+            });
+        }
+        self.rescue_global
+            .try_take(now_ms, Self::RESCUE_INTERVAL_MS, Self::RESCUE_BURST)
+    }
+
+    /// Post-AEAD accepted regular DM handshake / Msg2 TX cap (`4/s` global, `RFC-0003 §3.1`).
+    ///
+    /// Called strictly *after* `NoiseHandshake::read_msg1_bound` succeeds so forged junk frames
+    /// never spend accepted-handshake slots.
+    pub fn allow_dm_accept(&mut self, now_ms: u64) -> bool {
+        if self.max_accepted_per_sec == 0 {
+            return false;
+        }
+        if self.accepted_count == 0 || now_ms.saturating_sub(self.accepted_window_start_ms) >= 1_000
+        {
+            self.accepted_window_start_ms = now_ms;
+            self.accepted_count = 0;
+        }
+        if self.accepted_count >= self.max_accepted_per_sec {
+            return false;
+        }
+        self.accepted_count = self.accepted_count.saturating_add(1);
+        true
+    }
+}
+
 /// Default RFC-0004 §2.3 bounded local reliable DM queue capacity (`MAX_LOCAL_PENDING = 8`).
 pub const MAX_LOCAL_PENDING_DM: usize = 8;
 /// Maximum total transmission attempts per reliable DM (initial + 1 directed retry + 1 fallback flood).
@@ -6561,6 +6826,55 @@ mod tests {
             hrl_direct.allow([0x99; 8], false, 13_000),
             hrl_zero.allow([0x99; 8], false, 13_000)
         );
+
+        // 6. HandshakeAdmissionLimiter (Option B): new_zeroed + configure_rfc_default,
+        //    now_ms == 0, lane isolation, atomic per-pinned-slot check, low-battery clamp, BLE slot.
+        let mut hal = const { HandshakeAdmissionLimiter::<4>::new_zeroed() };
+        hal.configure_rfc_default();
+        assert_eq!(
+            core::mem::size_of::<HandshakeAdmissionLimiter<16>>(),
+            384,
+            "Option B limiter MUST stay smaller than legacy 416 B HandshakeRateLimiter<16>"
+        );
+        // Works cleanly at now_ms == 0.
+        assert!(hal.allow_dm_check(Some(0), None, 0));
+        // Exhaust pinned slot 0 burst (4 total at t=0): 5th at t=0 denied WITHOUT draining global!
+        assert!(hal.allow_dm_check(Some(0), None, 0));
+        assert!(hal.allow_dm_check(Some(0), None, 0));
+        assert!(hal.allow_dm_check(Some(0), None, 0));
+        assert!(!hal.allow_dm_check(Some(0), None, 0));
+        // Advance 62 ms (1 global token refilled, slot 0 still empty because peer interval=125 ms):
+        // slot 0 MUST fail without consuming the refilled global token, so slot 1 succeeds!
+        assert!(!hal.allow_dm_check(Some(0), None, 62));
+        assert!(hal.allow_dm_check(Some(1), None, 62));
+        // Rescue and Observed lanes are completely independent of Pinned exhaustion.
+        for _ in 0..4 {
+            assert!(hal.allow_rescue_check(None, 62));
+        }
+        assert!(!hal.allow_rescue_check(None, 62));
+        assert!(hal.allow_rescue_check(None, 62 + 125));
+        assert!(hal.allow_dm_check(None, None, 62));
+        assert!(hal.allow_dm_check(None, None, 62));
+        assert!(!hal.allow_dm_check(None, None, 62));
+        // BLE slot 0 is isolated from LoRa lanes and from BLE slot 1.
+        assert!(hal.allow_dm_check(Some(0), Some(0), 62));
+        assert!(hal.allow_dm_check(Some(0), Some(0), 62));
+        assert!(!hal.allow_dm_check(Some(0), Some(0), 62));
+        assert!(hal.allow_dm_check(Some(0), Some(1), 62));
+        // Low-battery (<20%) drops pinned burst to 2 (interval 250 ms / peer 500 ms), rescue stays 8/s.
+        hal.set_low_battery(true);
+        assert!(hal.is_low_battery());
+        assert!(hal.allow_dm_check(Some(2), None, 5_000));
+        assert!(hal.allow_dm_check(Some(2), None, 5_000));
+        assert!(!hal.allow_dm_check(Some(2), None, 5_000));
+        assert!(!hal.allow_dm_check(Some(2), None, 5_250)); // peer 500 ms interval still waiting
+        assert!(hal.allow_dm_check(Some(2), None, 5_500));
+        // Post-AEAD accepted DM cap: strictly 4/s, independent of failed checks.
+        for _ in 0..4 {
+            assert!(hal.allow_dm_accept(5_500));
+        }
+        assert!(!hal.allow_dm_accept(5_900));
+        assert!(hal.allow_dm_accept(6_500));
     }
 
     #[test]
