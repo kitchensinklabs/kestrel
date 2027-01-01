@@ -18954,11 +18954,21 @@ impl<
                     && now >= s.send_at_ms
             });
             if awaiting_reply || home_tx_due {
+                self.rendezvous_scan_next_ms = now;
                 return;
             }
-            // Review #2: Never chop an in-flight home frame on scan entry (bounded `1.4 s` cap).
+            // Review #2/#2b: Never chop an in-flight home frame on scan entry (bounded `1.4 s`
+            // cap measured from the later of `rendezvous_scan_next_ms` and any post-TX hold-off
+            // end so sparse ticks still honor the guard without starving scan entry).
+            let hold_end = if self.last_home_tx_ms > 0 {
+                self.last_home_tx_ms
+                    .saturating_add(RENDEZVOUS_SCAN_POST_TX_HOLDOFF_MS)
+            } else {
+                0
+            };
             let entry_defer_cap = self
                 .rendezvous_scan_next_ms
+                .max(hold_end)
                 .saturating_add(RENDEZVOUS_SCAN_RX_DEFER_MAX_MS);
             if now < entry_defer_cap && self.radio.is_rx_active() {
                 return;
