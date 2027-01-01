@@ -2310,10 +2310,13 @@ const SOS_GROUP_R4_LISTEN_MS: u32 = 302_000;
 const SOS_GROUP_R4_MAX_LISTENS_PER_HOUR: u8 = 3;
 const SOS_GROUP_MAX_HOLD_ENTRIES: usize = 4;
 const SOS_GROUP_R4_NONE: u8 = 0xFF;
-/// Hard ceiling (`15 s`) on waiting for home `GROUP_SOS_PASS` / `RELAY_LOCAL` / `DM_RETRY` to
-/// drain before entering R4 targeted listen (`R-07 Part 1 v4 B3`: prevents a busy 1% G1 queue
-/// from holding `r4_pending_idx` indefinitely).
-const SOS_GROUP_R4_PENDING_MAX_MS: u32 = 15_000;
+/// Hard ceiling (`8 s`, strictly `< SOS_GROUP_HB_LISTEN_MS = 10 s`) on waiting for home
+/// `GROUP_SOS_PASS` / `RELAY_LOCAL` / `DM_RETRY` to drain before entering R4 targeted listen
+/// (`R-07 Part 1 v4 B3 / v4b Q2`). Once a released DM is encrypted into a live `ReliableDmQueue`
+/// slot it runs standard home retries (not re-held), so capping the pending wait at 8 s leaves
+/// 2 s of TX/airtime margin inside the victim's 10 s listen window while preventing a busy 1% G1
+/// queue from stalling `r4_pending_idx` or PR #65's 66 s starvation scan.
+const SOS_GROUP_R4_PENDING_MAX_MS: u32 = 8_000;
 
 const HOLD_FLAG_ACTIVE: u8 = 1 << 0;
 const HOLD_FLAG_TOMBSTONE: u8 = 1 << 1;
@@ -17086,7 +17089,31 @@ impl<
             ph[3].to_ascii_uppercase(),
         ];
         self.push_outbound_dm_chat(*b"DM> ", dst4, peer_id, dm_ep, dm_seq, msg);
+        if let Some(evicted_peer) = self.node.take_last_reclaimed_held_dm_peer() {
+            self.notify_held_dm_dropped_for_rescue(evicted_peer);
+        }
         true
+    }
+
+    /// Notify the local sender when a rescue DM reclaimed an oldest heartbeat-held `Private` DM
+    /// slot from a full 8-slot `ReliableDmQueue` (`R-07 Part 1 v4b Q1`).
+    fn notify_held_dm_dropped_for_rescue(&mut self, evicted_peer: [u8; 8]) {
+        let mut eh = [0u8; 16];
+        encode_hex_8(&evicted_peer, &mut eh);
+        let peer_hex = core::str::from_utf8(&eh).unwrap_or("?");
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL DM_EVICT] reason=rescue_priority peer={}",
+            peer_hex
+        );
+        let tag4 = [
+            eh[0].to_ascii_uppercase(),
+            eh[1].to_ascii_uppercase(),
+            eh[2].to_ascii_uppercase(),
+            eh[3].to_ascii_uppercase(),
+        ];
+        self.push_chat(*b"SYS ", tag4, "HELD DM DROPPED (RESCUE)");
+        self.set_headline("HELD DM DROPPED (RESCUE)");
     }
 
     #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
@@ -19377,12 +19404,15 @@ impl<
         let off_home = self.home_differs_from_rendezvous();
         let now_u32 = now as u32;
         self.sos_group.active_incident_id = inc_id;
-        // R-07 Part 1 v4: on boot-resume, seed `seq` from persisted `open_epoch * 13 mod 64`
-        // (13 is coprime to 64) so the first post-reboot heartbeat never collides with the prior
-        // boot's 6-bit `hb_seq6` dedup residue, and seed `hb_index` from persisted elapsed time.
+        // R-07 Part 1 v4 / v4b Q3: on boot-resume, mix both persisted `open_epoch` (*13, coprime
+        // to 64) AND persisted `secs_since_activation` (/10 + 1, *7, coprime to 64) so the first
+        // post-reboot heartbeat never collides with a prior boot's 6-bit `hb_seq6` dedup residue
+        // even if `open_epoch` did not increment across a storage-fault restart.
         if boot_resume {
             let st = self.open_sos.persisted_state();
-            self.sos_group.seq = st.open_epoch.wrapping_mul(13) & 0x3F;
+            let sec_mix = ((st.secs_since_activation / 10).wrapping_add(1)).wrapping_mul(7) as u16;
+            let boot_seed = (st.open_epoch.wrapping_mul(13).wrapping_add(sec_mix)) & 0x3F;
+            self.sos_group.seq = if boot_seed == 0 { 1 } else { boot_seed };
             self.sos_group.hb_index = if st.secs_since_activation >= 7_200 {
                 4
             } else if st.secs_since_activation >= 3_600 {
@@ -20352,14 +20382,20 @@ impl<
         let Some(f) = frame.get(..n) else {
             return false;
         };
-        self.enqueue_open_sos_frame(
+        let queued = self.enqueue_open_sos_frame(
             f,
             sos_res,
             now,
             "SOS_DM_DATA",
             TxClass::SosRescueDm,
             victim_open_src_id,
-        )
+        );
+        if queued {
+            if let Some(evicted_peer) = self.node.take_last_reclaimed_held_dm_peer() {
+                self.notify_held_dm_dropped_for_rescue(evicted_peer);
+            }
+        }
+        queued
     }
 
     #[inline(never)]

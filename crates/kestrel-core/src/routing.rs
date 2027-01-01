@@ -3882,8 +3882,38 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         is_recovery_reply: bool,
         session_kind: DmSessionKind,
     ) -> bool {
+        self.track_with_session_kind_evict(
+            peer_id,
+            epoch,
+            seq,
+            frame,
+            retry_interval_ms,
+            now_ms,
+            via_ble,
+            is_recovery_reply,
+            session_kind,
+        )
+        .0
+    }
+
+    /// Track an outbound `want_ack` DM frame with exact three-way [`DmSessionKind`] isolation,
+    /// returning `(tracked, evicted_held_peer)` where `evicted_held_peer` is `Some(peer_id)` if
+    /// a rescue DM reclaimed an occupied heartbeat-held `Private` slot (`R-07 Part 1 v4b Q1`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn track_with_session_kind_evict(
+        &mut self,
+        peer_id: [u8; 8],
+        epoch: u16,
+        seq: u32,
+        frame: &[u8],
+        retry_interval_ms: u64,
+        now_ms: u64,
+        via_ble: bool,
+        is_recovery_reply: bool,
+        session_kind: DmSessionKind,
+    ) -> (bool, Option<[u8; 8]>) {
         if frame.is_empty() || frame.len() > LORA_MAX_FRAME_LEN {
-            return false;
+            return (false, None);
         }
         let target_idx = self.slots.iter().position(|s| !s.used).or_else(|| {
             if !session_kind.is_any_open_rescue() {
@@ -3905,9 +3935,13 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         });
         if let Some(idx) = target_idx {
             if let Some(slot) = self.slots.get_mut(idx) {
-                if slot.used {
+                let evicted_peer = if slot.used {
+                    let prev_peer = slot.peer_id;
                     slot.frame.zeroize();
-                }
+                    Some(prev_peer)
+                } else {
+                    None
+                };
                 slot.used = true;
                 slot.via_ble = via_ble;
                 slot.is_recovery_reply = is_recovery_reply;
@@ -3925,10 +3959,10 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 if let Some(dst) = slot.frame.get_mut(..frame.len()) {
                     dst.copy_from_slice(frame);
                 }
-                return true;
+                return (true, evicted_peer);
             }
         }
-        false
+        (false, None)
     }
 
     /// Number of currently heartbeat-held private DMs queued for `peer_id` (`R-07 v2.3 §2`).
