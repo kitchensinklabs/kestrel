@@ -17043,3 +17043,160 @@ fn double_fault_v3_e2e_whole_receive_path_dedup_same_secs_and_forged_first_sg9()
         );
     }
 }
+
+
+/// PR #61 (`a7edc40`) deferred follow-up test (per @muse & @duet):
+/// 1. Msg2 path (`lib.rs:12234-12239`): refreshes `rescue_attempt.next_msg1_ms = now + 5_000`
+///    even when `send_rescuer_first_dm` succeeds (`true`) for the active attempt's peer.
+/// 2. Msg2 path active-peer guard: an inbound Msg2 for a non-active peer MUST NOT overwrite the
+///    active attempt's `next_msg1_ms`.
+/// 3. `retry_or_lose_unconfirmed_first_dm` (`lib.rs:18797-18799`): refreshes `next_msg1_ms` to
+///    `now + 5_000` even when `send_rescuer_first_dm` returns `true` so the `ConnectedUnconfirmed`
+///    F1 poll backstop can never spin faster than 5 s.
+#[test]
+fn pr61_a7edc40_next_msg1_ms_unconditional_refresh_and_active_peer_guard() {
+    use kestrel_core::open::{OpenFrameParams, OPEN_KIND_DISTRESS};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let build_pair_ready_for_msg2 = |seed_v: u8, seed_r: u8| {
+        let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [seed_v; 32]);
+        let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [seed_r; 32]);
+        v_sh.now.set(10_000);
+        r_sh.now.set(10_000);
+        victim.poll();
+        rescuer.poll();
+        let _ = take_tx(&v_sh);
+        let _ = take_tx(&r_sh);
+        assert!(victim.arm_sos_countdown(false, 10_000));
+        v_sh.now.set(20_500);
+        victim.poll();
+        let _ = take_tx(&v_sh);
+        let v_id = victim.open_identity.as_ref().unwrap();
+        let v_open_id = *v_id.open_src_id();
+        let v_inc = victim.open_sos.persisted_state().incident_id;
+        let v_ep = victim.open_sos.persisted_state().open_epoch;
+        let mut df = [0u8; LORA_MAX_FRAME_LEN];
+        let dlen = v_id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: v_ep,
+                    seq: 60,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: v_inc,
+                    secs_since_activation: 10,
+                    batt_pct: 90,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "A7EDC40 TEST",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut df,
+            )
+            .unwrap();
+        let g3 =
+            kestrel_core::routing::RegionProfile::for_region(RegionId::Eu868SubG1).sos_rendezvous();
+        let saved = rescuer.lora_cfg;
+        rescuer.lora_cfg.frequency_hz = g3.frequency_hz;
+        rescuer.lora_cfg.spreading_factor = g3.spreading_factor;
+        rescuer.lora_cfg.bandwidth_khz = g3.bandwidth_khz;
+        rescuer.lora_cfg.coding_rate_denom = g3.coding_rate_denom;
+        rescuer.lora_cfg.preamble_syms = g3.preamble_syms;
+        *r_sh.rx.borrow_mut() = df[..dlen].to_vec();
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(21_000);
+        rescuer.poll();
+        rescuer.lora_cfg = saved;
+        assert!(rescuer.confirm_rescue_contact(v_open_id, 21_100));
+        let _ = take_tx(&r_sh);
+        r_sh.now.set(26_500);
+        rescuer.poll();
+        let m1 = take_tx(&r_sh)
+            .into_iter()
+            .find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+            })
+            .unwrap();
+        *v_sh.rx.borrow_mut() = m1;
+        v_sh.irq.set(0x0002);
+        v_sh.dio1.set(true);
+        v_sh.now.set(27_000);
+        victim.poll();
+        v_sh.now.set(28_200);
+        victim.poll();
+        let m2 = take_tx(&v_sh)
+            .into_iter()
+            .find(|f| {
+                FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                    .is_ok_and(|h| h.frame_type == FrameType::DmHandshake && h.src_id == v_open_id)
+            })
+            .unwrap();
+        (rescuer, r_sh, v_open_id, m2)
+    };
+
+    // 1 + 3: Active peer receives Msg2 -> send_rescuer_first_dm succeeds (true), AND next_msg1_ms
+    //        MUST still refresh to now + 5_000; retry_or_lose_unconfirmed_first_dm on a succeeding
+    //        send MUST also refresh next_msg1_ms to now + 5_000.
+    {
+        let (mut rescuer, r_sh, v_open_id, m2) = build_pair_ready_for_msg2(0xC1, 0xC2);
+        rescuer.rescue_attempt.next_msg1_ms = 27_000;
+        *r_sh.rx.borrow_mut() = m2;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(29_000);
+        rescuer.poll();
+        assert_eq!(
+            rescuer
+                .open_inbox()
+                .find_distress_by_src_id(&v_open_id)
+                .unwrap()
+                .rescue_state,
+            RescueState::ConnectedUnconfirmed
+        );
+        assert_eq!(
+            rescuer.rescue_attempt.next_msg1_ms, 34_000,
+            "a7edc40 Msg2 path: next_msg1_ms must refresh to now + 5_000 even when send_rescuer_first_dm returns true"
+        );
+        assert!(
+            rescuer.node.has_pending_reliable_dm_for_kind(
+                &v_open_id,
+                kestrel_node::DmSessionKind::OpenRescueInitiator,
+            ),
+            "first DM must be tracked in ReliableDmQueue"
+        );
+
+        // Now call retry_or_lose_unconfirmed_first_dm directly at t = 35_000 (send succeeds):
+        // next_msg1_ms MUST advance to 40_000 (not stay at 34_000!).
+        rescuer.retry_or_lose_unconfirmed_first_dm(v_open_id, 35_000);
+        assert_eq!(
+            rescuer.rescue_attempt.next_msg1_ms, 40_000,
+            "a7edc40 retry path: next_msg1_ms must refresh to now + 5_000 even when send_rescuer_first_dm returns true"
+        );
+    }
+
+    // 2: Active-peer guard on Msg2 path: if rescue_attempt tracks another peer, an inbound Msg2
+    //    for v_open_id MUST NOT clobber the active attempt's next_msg1_ms!
+    {
+        let (mut rescuer, r_sh, v_open_id, m2) = build_pair_ready_for_msg2(0xC3, 0xC4);
+        assert_ne!(v_open_id, [0xEE; 8]);
+        rescuer.rescue_attempt.peer_id = [0xEE; 8];
+        rescuer.rescue_attempt.next_msg1_ms = 77_777;
+        *r_sh.rx.borrow_mut() = m2;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(29_000);
+        rescuer.poll();
+        assert_eq!(
+            rescuer.rescue_attempt.next_msg1_ms, 77_777,
+            "a7edc40 active-peer guard: Msg2 from non-active peer must not clobber active attempt's next_msg1_ms"
+        );
+    }
+}
