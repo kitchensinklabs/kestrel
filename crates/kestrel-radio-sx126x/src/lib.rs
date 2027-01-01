@@ -381,6 +381,18 @@ impl<B: Sx126xBus> Sx126xRadio<B> {
         Ok(())
     }
 
+    /// Returns `true` iff the SX126x currently reports an in-progress or undrained LoRa RX frame
+    /// (`IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID | IRQ_RX_DONE` without `IRQ_CRC_ERR |
+    /// IRQ_HEADER_ERR`), allowing channel schedulers (e.g. off-home rendezvous listen-scan) to
+    /// defer retuning until the packet completes. Fails safe (`false`) on SPI error.
+    pub fn is_rx_active(&mut self) -> bool {
+        let Ok(irq) = self.get_irq_status() else {
+            return false;
+        };
+        let errored = (irq & (IRQ_CRC_ERR | IRQ_HEADER_ERR)) != 0;
+        !errored && (irq & (IRQ_RX_DONE | IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID)) != 0
+    }
+
     /// Poll the SX126x continuous-RX deafness watchdog (`now_ms` monotonic clock).
     ///
     /// Detects two live-band SX1262 failure modes and recovers cleanly via
