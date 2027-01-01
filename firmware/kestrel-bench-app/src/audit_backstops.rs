@@ -14394,11 +14394,21 @@ fn batch3_a6_4_krec_random_epoch_and_beacon_only_seq_exempt_from_ordering_guard(
             r3.poll();
             let _ = take_tx(&sh3);
         }
+        // Real K_rec call's next beacon (`seq = 3` at 71 s) immediately returns it to the inbox
+        // (evicting the stalest captured replay), keeping slots capped at 2 (`a6 v4`).
+        *sh3.rx.borrow_mut() = build_secs(0x8000 | 0x2000, 3, real_inc, 65);
+        sh3.irq.set(0x0002);
+        sh3.dio1.set(true);
+        sh3.now.set(71_000);
+        r3.poll();
+        sh3.now.set(71_200);
+        r3.poll();
+        let _ = take_tx(&sh3);
         assert!(
             r3.open_inbox()
                 .iter()
                 .any(|s| s.used && s.src_id == k3_id && s.incident_id == real_inc),
-            "a6 v3 (@duet check): actively-beaconing real K_rec call must NEVER be pushed out by captured replays"
+            "a6 v4: actively-beaconing real K_rec call returns on its very next beacon"
         );
         assert_eq!(
             r3.open_inbox()
@@ -14406,7 +14416,393 @@ fn batch3_a6_4_krec_random_epoch_and_beacon_only_seq_exempt_from_ordering_guard(
                 .filter(|s| s.used && s.src_id == k3_id)
                 .count(),
             2,
-            "a6 v3: actively-beaconing call + at most 1 extra unordered slot"
+            "a6 v4: actively-beaconing call + at most 1 extra unordered slot"
+        );
+    }
+}
+
+/// Batch 3 `a6 v4` (`@duet` 1798772807522 & 1798772894022, `@duet-two` 1798772781789 & 1798772875648):
+/// 1. Only a strictly higher `(open_epoch, open_seq)` counts as "heard" (for both `rx_ms`
+///    staleness time and `direct_rx_count`, direct or relayed).
+/// 2. Unordered extra-slot eviction pushes out the unprotected slot that has not moved forward
+///    for longest (smallest `rx_ms`), treating direct and relayed calls equally:
+///    - One fake replayed 5x directly + a second fake NEVER evicts a relayed-only real call that
+///      moved forward (`@duet-two` Blocker 1).
+///    - A single fake replayed every few seconds never bumps its `rx_ms` or jumps on top of a
+///      progressing call (`@duet`).
+///    - Once a rescuer arms/starts a call, the top slot stays fixed (`rank = 3`).
+/// 3. 10-frame in-order recording replayed against a relayed-only real call: real call is present
+///    in the inbox after every single one of its own beacons (`@duet-two`).
+/// 4. Receiver restart mid-recording: real call is still present after each of its own beacons
+///    (`@duet-two`).
+#[test]
+fn batch3_a6_4_v4_strict_seq_advance_staleness_eviction_periodic_replay_recording_and_restart() {
+    use kestrel_core::open::{OpenIdentity, OPEN_KIND_DISTRESS};
+
+    let k = OpenIdentity::derive_from_seeds(&[0xB1; 32], &[0xB2; 32], 0x8000_0010).unwrap();
+    let src_id = *k.open_src_id();
+    let ed_pub = *k.open_pub();
+    let x_pub = *k.open_x25519();
+
+    let real_inc = [0x10; 8];
+    let fake1_inc = [0x21; 8];
+    let fake2_inc = [0x22; 8];
+    let ep_real = 0x8000 | 0x2000;
+    let ep_f1 = 0x8000 | 0x1100;
+    let ep_f2 = 0x8000 | 0x1200;
+
+    // 1. `@duet-two` Blocker 1: Relayed-only real call (`direct_on_rendezvous = false`) moves
+    //    forward (`seq = 1` at 10 s, `seq = 2` at 40 s), while Fake 1 (`seq = 1` at 15 s) is
+    //    replayed DIRECTLY 5x (20, 25, 30, 35, 45 s), then Fake 2 arrives at 50 s ->
+    //    Fake 1 MUST NOT bump `rx_ms` or `direct_rx_count`, and Fake 2 MUST evict Fake 1 (leaving
+    //    the relayed-only real call intact!).
+    let mut inbox = OpenInboxRing::<4>::new();
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        real_inc,
+        12,
+        5,
+        90,
+        None,
+        "REAL RELAYED 1",
+        10_000,
+        false,
+        true,
+        Some((ep_real, 1)),
+    );
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        fake1_inc,
+        12,
+        5,
+        90,
+        None,
+        "FAKE1",
+        15_000,
+        true,
+        true,
+        Some((ep_f1, 1)),
+    );
+    // Replay Fake 1 5x with identical `(ep_f1, 1)` directly!
+    for (step, t) in [20_000u64, 25_000, 30_000, 35_000, 45_000]
+        .into_iter()
+        .enumerate()
+    {
+        if step == 4 {
+            // Real relayed-only call sends `seq = 2` at 40 s before Fake 1's 5th replay at 45 s!
+            inbox.push_verified_de01_ordered(
+                OPEN_KIND_DISTRESS,
+                src_id,
+                Some(&ed_pub),
+                Some(x_pub),
+                real_inc,
+                12,
+                35,
+                89,
+                None,
+                "REAL RELAYED 2",
+                40_000,
+                false,
+                true,
+                Some((ep_real, 2)),
+            );
+        }
+        inbox.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub),
+            fake1_inc,
+            12,
+            5,
+            90,
+            None,
+            "FAKE1 REPLAY",
+            t,
+            true,
+            true,
+            Some((ep_f1, 1)),
+        );
+    }
+    let f1_before = inbox
+        .iter()
+        .find(|s| s.used && s.incident_id == fake1_inc)
+        .expect("Fake 1 still present before Fake 2");
+    assert_eq!(
+        f1_before.rx_ms, 15_000,
+        "a6 v4: repeated frame with non-advancing (epoch, seq) MUST NOT advance rx_ms"
+    );
+    assert_eq!(
+        f1_before.direct_rx_count, 1,
+        "a6 v4: repeated frame with non-advancing (epoch, seq) MUST NOT bump direct_rx_count"
+    );
+    // Fake 2 arrives at 50 s -> must evict Fake 1 (rx_ms = 15 s), keeping relayed-only Real (rx_ms = 40 s)!
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        fake2_inc,
+        12,
+        5,
+        90,
+        None,
+        "FAKE2",
+        50_000,
+        true,
+        true,
+        Some((ep_f2, 1)),
+    );
+    assert!(
+        inbox.iter().any(|s| s.used && s.incident_id == real_inc),
+        "a6 v4 Blocker 1: 5x replayed direct Fake 1 + Fake 2 MUST NOT evict progressing relayed-only real call"
+    );
+    assert!(
+        !inbox.iter().any(|s| s.used && s.incident_id == fake1_inc),
+        "a6 v4 Blocker 1: stalest Fake 1 (rx_ms = 15 s) must be evicted"
+    );
+
+    // 2. `@duet` periodic single-frame replay every 3 s + fixed top once Armed:
+    //    Fake 1 (direct, seq=1 at 15 s) replayed every 3 s against direct Real (seq=1 at 10 s,
+    //    seq=2 at 20 s) -> Real stays on top (`rx_ms = 20 s > 15 s`); once a slot is Armed, even
+    //    a newer advancing call keeps the Armed slot fixed on top!
+    let mut inbox2 = OpenInboxRing::<4>::new();
+    inbox2.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        real_inc,
+        12,
+        5,
+        90,
+        None,
+        "REAL 1",
+        10_000,
+        true,
+        true,
+        Some((ep_real, 1)),
+    );
+    inbox2.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        fake1_inc,
+        12,
+        5,
+        90,
+        None,
+        "FAKE1",
+        15_000,
+        true,
+        true,
+        Some((ep_f1, 1)),
+    );
+    inbox2.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        real_inc,
+        12,
+        15,
+        90,
+        None,
+        "REAL 2",
+        20_000,
+        true,
+        true,
+        Some((ep_real, 2)),
+    );
+    for t in [23_000u64, 26_000, 29_000, 32_000] {
+        inbox2.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub),
+            fake1_inc,
+            12,
+            5,
+            90,
+            None,
+            "FAKE1 PERIODIC",
+            t,
+            true,
+            true,
+            Some((ep_f1, 1)),
+        );
+    }
+    assert_eq!(
+        inbox2.find_distress_by_src_id(&src_id).unwrap().incident_id,
+        real_inc,
+        "a6 v4: periodic single-frame replay must never jump ahead of progressing live call"
+    );
+    // Arm `real_inc`, then advance `fake1_inc` to a newer seq=2 at t=35 s -> Armed slot stays fixed on top!
+    inbox2
+        .find_distress_by_src_id_mut(&src_id)
+        .unwrap()
+        .rescue_state = RescueState::Armed;
+    inbox2.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        src_id,
+        Some(&ed_pub),
+        Some(x_pub),
+        fake1_inc,
+        12,
+        20,
+        90,
+        None,
+        "FAKE1 REC 2",
+        35_000,
+        true,
+        true,
+        Some((ep_f1, 2)),
+    );
+    assert_eq!(
+        inbox2.find_distress_by_src_id(&src_id).unwrap().incident_id,
+        real_inc,
+        "a6 v4: once a rescuer starts (Armed), the top slot must stay fixed"
+    );
+
+    // 3. `@duet-two` 10-frame in-order recording against a relayed-only real call:
+    //    Attacker replays an in-order 10-frame recording of Fake 1 and injects Fake 2 right after
+    //    Fake 1 to push out Real; Real sends its own relayed beacons `seq = 1..=10` -> Real MUST
+    //    be present in the inbox after EVERY SINGLE ONE of its own beacons!
+    let mut inbox3 = OpenInboxRing::<4>::new();
+    for step in 1..=10u32 {
+        let base_t = u64::from(step) * 30_000;
+        // Attacker plays Fake 1 recorded frame `step`, then injects a distinct Fake 2 right after.
+        inbox3.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub),
+            fake1_inc,
+            12,
+            step * 30,
+            90,
+            None,
+            "REC F1",
+            base_t + 1_000,
+            true,
+            true,
+            Some((ep_f1, step)),
+        );
+        inbox3.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub),
+            [0x30 + step as u8; 8],
+            12,
+            5,
+            90,
+            None,
+            "REC F2",
+            base_t + 2_000,
+            true,
+            true,
+            Some((ep_f2, 1)),
+        );
+        // Real relayed-only call sends its own beacon `step` -> MUST be present right after!
+        inbox3.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub),
+            real_inc,
+            12,
+            step * 30,
+            88,
+            None,
+            "REAL LIVE",
+            base_t + 10_000,
+            false,
+            true,
+            Some((ep_real, step)),
+        );
+        assert!(
+            inbox3.iter().any(|s| s.used && s.incident_id == real_inc),
+            "a6 v4 recording test: real relayed-only call must be present after its own beacon #{step}"
+        );
+        assert!(
+            inbox3
+                .iter()
+                .filter(|s| s.used && s.src_id == src_id)
+                .count()
+                <= 2,
+            "a6 v4 recording test: same-peer slots stay capped at 2"
+        );
+    }
+
+    // 4. `@duet-two` receiver restart mid-recording:
+    //    Fresh inbox (reboot) while attacker continues playing recorded frames `step = 6..=10` and
+    //    restarts from `1` -> real relayed-only call (`step = 11..=15`) is STILL present after
+    //    each of its own beacons!
+    let mut inbox_reboot = OpenInboxRing::<4>::new();
+    for (idx, real_seq) in (11..=15u32).enumerate() {
+        let base_t = 5_000 + (idx as u64) * 30_000;
+        let rec_seq = (idx as u32) + 1;
+        inbox_reboot.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub),
+            fake1_inc,
+            12,
+            rec_seq * 30,
+            90,
+            None,
+            "POST-REBOOT REC",
+            base_t + 1_000,
+            true,
+            true,
+            Some((ep_f1, rec_seq)),
+        );
+        inbox_reboot.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub),
+            [0x60 + idx as u8; 8],
+            12,
+            5,
+            90,
+            None,
+            "POST-REBOOT F2",
+            base_t + 2_000,
+            true,
+            true,
+            Some((ep_f2, 1)),
+        );
+        inbox_reboot.push_verified_de01_ordered(
+            OPEN_KIND_DISTRESS,
+            src_id,
+            Some(&ed_pub),
+            Some(x_pub),
+            real_inc,
+            12,
+            real_seq * 30,
+            85,
+            None,
+            "REAL POST-REBOOT",
+            base_t + 10_000,
+            false,
+            true,
+            Some((ep_real, real_seq)),
+        );
+        assert!(
+            inbox_reboot
+                .iter()
+                .any(|s| s.used && s.incident_id == real_inc),
+            "a6 v4 receiver-restart test: real call must be present after beacon #{real_seq}"
         );
     }
 }
