@@ -1465,7 +1465,10 @@ impl OpenSosEngine {
     }
 
     /// Deep review a4-2: `true` iff (key, incident) was seen cancelled at an `(epoch, seq)`
-    /// at or after this frame's.
+    /// at or after this frame's. Item 3b (claude 1798786195138): a random `K_rec` epoch
+    /// (`>= 0x8000`) has no order across boots, and one incident can span several of them after a
+    /// failed commit on restart, so such a frame of a cancelled incident is cancelled whatever its
+    /// order. A new SOS under `K_rec` draws a new incident id, so it is not affected.
     fn is_cancelled_not_newer(
         &self,
         pub_hash: &[u8; 16],
@@ -1475,9 +1478,10 @@ impl OpenSosEngine {
     ) -> bool {
         let fp = cancel_fingerprint(pub_hash, incident_id);
         let order = cancel_order(epoch, seq);
+        let random_epoch = (epoch & OPEN_REC_RANDOM_EPOCH_BIT) != 0;
         self.cancel_marks
             .iter()
-            .any(|m| m.is_used() && m.fp == fp && order <= m.order)
+            .any(|m| m.is_used() && m.fp == fp && (random_epoch || order <= m.order))
     }
 
     /// Deep review a4-2: age the cancel marks by `mins` whole minutes (the board counts minute
@@ -3001,7 +3005,8 @@ impl OpenSosEngine {
         // Deep review a4-2: remember verified cancels, and never re-raise or relay a cancelled
         // incident with a DISTRESS-class frame that is not newer than the cancel (a replay or a
         // late pre-cancel copy). A new incident id, or the same incident resumed under a newer
-        // `(epoch, seq)` after a reboot, still goes through. A beacon-only seq
+        // `(epoch, seq)` after a reboot, still goes through; a random `K_rec` epoch has no order, so
+        // it never counts as newer (item 3b). A beacon-only seq
         // (`>= OPEN_TRNG_FAULT_SEQ_BASE`) restarts at the base after every boot, so it cannot
         // be ordered against the cancel and is exempt (duet-two 1798777317424).
         if urgent && parsed.incident_id != [0u8; 8] {
