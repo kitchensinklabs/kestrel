@@ -15125,53 +15125,134 @@ fn r07_part2_followup_4_failed_exit_rendezvous_scan_recovers_to_home_via_f09() {
     assert!(app.pre_sos_lora_restore.is_none());
 }
 
-/// Deep review a2-1: a `configure()` failure OUTSIDE an SOS retune (here a mid-SOS `txpwr`)
-/// leaves `pre_sos_lora_restore == None`. The F-09 5 s self-recovery MUST still bring the radio
-/// back while the SOS is owed, so LoRa DISTRESS resumes without a reboot or an operator command.
+/// Deep review a2-1 + R-07 Part 1 off-home rendezvous stay:
+/// 1. Same-channel region (`Us915Wide500k`, home == rescue `906.875 MHz`): a `configure()` failure
+///    OUTSIDE an SOS retune (mid-SOS `txpwr`) leaves `pre_sos_lora_restore == None`. F-09 5 s
+///    self-recovery MUST bring the radio back on `906.875 MHz` and resume LoRa DISTRESS.
+/// 2. Split-channel region (`Eu868SubG1`, home `868.100 MHz` != rescue `869.525 MHz`): an active
+///    victim stays on the rescue channel (`pre_sos_lora_restore == Some(...)`). After a mid-SOS
+///    `configure()` failure, F-09 5 s self-recovery MUST retune straight back to the rescue channel
+///    (`869.525 MHz`), NOT home (`868.100 MHz`), while preserving `pre_sos_lora_restore`, and
+///    resume LoRa DISTRESS.
 #[test]
 fn deep_review_a2_1_radio_recovers_mid_sos_after_non_retune_configure_failure() {
-    let (mut app, sh) = boot_with_seed(Some(1), [0xE7; 32]);
-    let _ = app.set_region_profile(RegionProfile::for_region(RegionId::Eu868SubG1), 1_000);
-    let _ = take_tx(&sh);
-    assert!(app.arm_sos_countdown(false, 2_000));
+    // --- Case 1: home and rescue channel are the same (`Us915Wide500k`, `pre_sos_lora_restore == None`) ---
+    {
+        let (mut app, sh) = boot_with_seed(Some(1), [0xE7; 32]);
+        let us = RegionProfile::for_region(RegionId::Us915Wide500k);
+        let rdv_freq = us.sos_rendezvous().frequency_hz;
+        let _ = app.set_region_profile(us, 1_000);
+        let _ = take_tx(&sh);
+        assert!(app.arm_sos_countdown(false, 2_000));
 
-    // Activation and the first DISTRESS slot: retune, send, home restore.
-    for t in [12_100u64, 12_600, 13_100] {
-        sh.now.set(t);
+        // Activation and the first DISTRESS slot: retune, send, same-channel home restore.
+        for t in [12_100u64, 12_600, 13_100] {
+            sh.now.set(t);
+            app.poll();
+        }
+        assert!(app.open_sos.is_distress_active(), "SOS must be active");
+        assert!(app.radio_ready);
+        assert!(
+            app.pre_sos_lora_restore.is_none(),
+            "same-channel region restores home preset after the first SOS slot"
+        );
+
+        // A failed `txpwr` mid-SOS: the radio fails closed with nothing saved to restore.
+        sh.fail_spi.set(true);
+        let drive = app.lora_cfg.tx_power_dbm;
+        assert!(!app.set_tx_power_dbm(drive));
+        assert!(!app.radio_ready);
+        sh.fail_spi.set(false);
+
+        // The bus is healthy again: the next poll MUST recover the radio while the SOS is owed.
+        sh.now.set(20_000);
         app.poll();
+        assert!(
+            app.radio_ready,
+            "a2-1 (same-channel): radio MUST self-recover while an SOS is owed, even with no pre-SOS state saved"
+        );
+        assert_eq!(app.lora_cfg.frequency_hz, rdv_freq);
+        assert!(app.pre_sos_lora_restore.is_none());
+
+        // LoRa DISTRESS MUST resume at the next scheduled beacon (activation + 30 s).
+        let tx_before = sh.set_tx.get();
+        for t in (20_500u64..=45_000).step_by(500) {
+            sh.now.set(t);
+            app.poll();
+        }
+        assert!(
+            sh.set_tx.get() > tx_before,
+            "a2-1 (same-channel): LoRa DISTRESS MUST resume after the radio recovers"
+        );
     }
-    assert!(app.open_sos.is_distress_active(), "SOS must be active");
-    assert!(app.radio_ready);
-    assert!(
-        app.pre_sos_lora_restore.is_none(),
-        "home preset restored after the first SOS slot"
-    );
 
-    // A failed `txpwr` mid-SOS: the radio fails closed with nothing saved to restore.
-    sh.fail_spi.set(true);
-    let drive = app.lora_cfg.tx_power_dbm;
-    assert!(!app.set_tx_power_dbm(drive));
-    assert!(!app.radio_ready);
-    sh.fail_spi.set(false);
+    // --- Case 2: home and rescue channel differ (`Eu868SubG1`, victim stays on rescue channel) ---
+    {
+        let (mut app, sh) = boot_with_seed(Some(1), [0xE9; 32]);
+        let eu_g1 = RegionProfile::for_region(RegionId::Eu868SubG1);
+        let rdv = eu_g1.sos_rendezvous();
+        let _ = app.set_region_profile(eu_g1, 1_000);
+        let orig_restore = (app.lora_cfg.tx_power_dbm, app.lora_cfg.preamble_syms);
+        let _ = take_tx(&sh);
+        assert!(app.arm_sos_countdown(false, 2_000));
 
-    // The bus is healthy again: the next poll MUST recover the radio while the SOS is owed.
-    sh.now.set(20_000);
-    app.poll();
-    assert!(
-        app.radio_ready,
-        "a2-1: radio MUST self-recover while an SOS is owed, even with no pre-SOS state saved"
-    );
+        // Activation and the first DISTRESS slot: victim stays on EU868 rescue channel (`869.525 MHz`).
+        for t in [12_100u64, 12_600, 13_100] {
+            sh.now.set(t);
+            app.poll();
+        }
+        assert!(app.open_sos.is_distress_active(), "SOS must be active");
+        assert!(app.radio_ready);
+        assert_eq!(
+            app.lora_cfg.frequency_hz, rdv.frequency_hz,
+            "off-home victim must stay tuned to rescue channel after the first SOS slot"
+        );
+        assert_eq!(
+            app.pre_sos_lora_restore,
+            Some(orig_restore),
+            "off-home victim must retain saved home drive & preamble during rescue stay"
+        );
 
-    // LoRa DISTRESS MUST resume at the next scheduled beacon (activation + 30 s).
-    let tx_before = sh.set_tx.get();
-    for t in (20_500u64..=45_000).step_by(500) {
-        sh.now.set(t);
+        // Inject a mid-SOS `txpwr` configure failure while staying on the rescue channel.
+        sh.fail_spi.set(true);
+        let drive = app.lora_cfg.tx_power_dbm;
+        assert!(!app.set_tx_power_dbm(drive));
+        assert!(!app.radio_ready);
+        sh.fail_spi.set(false);
+
+        // Bus heals: F-09 recovery MUST go straight back to the rescue channel (`869.525 MHz`),
+        // NOT home (`868.100 MHz`), and MUST preserve `pre_sos_lora_restore`.
+        sh.now.set(20_000);
         app.poll();
+        assert!(
+            app.radio_ready,
+            "a2-1 (off-home): radio MUST self-recover while an SOS is active"
+        );
+        assert_eq!(
+            app.lora_cfg.frequency_hz, rdv.frequency_hz,
+            "a2-1 (off-home): recovery during active SOS MUST go straight back to rescue channel, not home"
+        );
+        assert_eq!(
+            app.lora_cfg.preamble_syms, rdv.preamble_syms,
+            "a2-1 (off-home): recovery must restore rescue preamble"
+        );
+        assert_eq!(
+            app.pre_sos_lora_restore,
+            Some(orig_restore),
+            "a2-1 (off-home): recovery must preserve pre_sos_lora_restore for later home return"
+        );
+
+        // LoRa DISTRESS MUST resume at the next scheduled beacon (activation + 30 s).
+        let tx_before = sh.set_tx.get();
+        for t in (20_500u64..=45_000).step_by(500) {
+            sh.now.set(t);
+            app.poll();
+        }
+        assert!(
+            sh.set_tx.get() > tx_before,
+            "a2-1 (off-home): LoRa DISTRESS MUST resume after recovering straight to rescue channel"
+        );
     }
-    assert!(
-        sh.set_tx.get() > tx_before,
-        "a2-1: LoRa DISTRESS MUST resume after the radio recovers"
-    );
 }
 
 /// Deep review a2-1 guard: outside an incident the KA-55(3) stay-closed rule is unchanged; a
