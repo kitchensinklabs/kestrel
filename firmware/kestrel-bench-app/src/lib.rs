@@ -2178,6 +2178,9 @@ pub const DEFAULT_RENDEZVOUS_SCAN_PERIOD_MS: u32 = 22_000;
 /// Post-home-TX hold-off window (`2.5 s`) before entering an off-home rendezvous listen-scan so
 /// the local G1 node stays on home long enough to receive `ACK_RECEIPT` and `DM_HS_MSG2` replies.
 const RENDEZVOUS_SCAN_POST_TX_HOLDOFF_MS: u64 = 2_500;
+/// Maximum post-Msg1 hold-off (`5 s`) while `pending_hs` is open so an unanswered handshake to an
+/// offline peer (`OWNER_PENDING_HS_TTL_MS = 120 s`) never silences G1 SOS scanning for 2 minutes.
+const RENDEZVOUS_SCAN_PENDING_HS_HOLDOFF_MS: u64 = 5_000;
 /// Bounded maximum RX-in-progress deferral (`1.4 s`, > full 255 B EU868 G3 `1,283 ms` frame) on
 /// scan entry and exit so in-flight LoRa packets complete without letting noise pin the radio.
 const RENDEZVOUS_SCAN_RX_DEFER_MAX_MS: u64 = 1_400;
@@ -18941,12 +18944,13 @@ impl<
             return;
         }
         if now >= self.rendezvous_scan_next_ms {
-            // Review #1: Stay on home while awaiting a Noise_IK Msg2 (`pending_hs`), while inside
-            // the `2.5 s` post-home-TX reply hold-off window, or when a home TX is already due.
-            let awaiting_reply = self.pending_hs.is_some()
-                || (self.last_home_tx_ms > 0
-                    && now.saturating_sub(self.last_home_tx_ms)
-                        < RENDEZVOUS_SCAN_POST_TX_HOLDOFF_MS);
+            // Review #1 / v4: Stay on home while awaiting a Noise_IK Msg2 (`pending_hs`, capped at
+            // `5 s` after `initiated_ms` so an offline peer's 120 s TTL never silences scanning),
+            // while inside the `2.5 s` post-home-TX reply hold-off, or when a home TX is due.
+            let awaiting_reply = self.pending_hs.as_ref().is_some_and(|ph| {
+                now.saturating_sub(ph.initiated_ms) < RENDEZVOUS_SCAN_PENDING_HS_HOLDOFF_MS
+            }) || (self.last_home_tx_ms > 0
+                && now.saturating_sub(self.last_home_tx_ms) < RENDEZVOUS_SCAN_POST_TX_HOLDOFF_MS);
             let home_tx_due = self.tx_queue.iter().any(|s| {
                 s.used
                     && !s.tx_class.is_sos_any()
@@ -18958,17 +18962,22 @@ impl<
                 return;
             }
             // Review #2/#2b: Never chop an in-flight home frame on scan entry (bounded `1.4 s`
-            // cap measured from the later of `rendezvous_scan_next_ms` and any post-TX hold-off
-            // end so sparse ticks still honor the guard without starving scan entry).
-            let hold_end = if self.last_home_tx_ms > 0 {
+            // cap measured from the later of `rendezvous_scan_next_ms` and any post-TX/Msg1
+            // hold-off end so sparse ticks still honor the guard without starving scan entry).
+            let tx_hold_end = if self.last_home_tx_ms > 0 {
                 self.last_home_tx_ms
                     .saturating_add(RENDEZVOUS_SCAN_POST_TX_HOLDOFF_MS)
             } else {
                 0
             };
+            let hs_hold_end = self.pending_hs.as_ref().map_or(0, |ph| {
+                ph.initiated_ms
+                    .saturating_add(RENDEZVOUS_SCAN_PENDING_HS_HOLDOFF_MS)
+            });
             let entry_defer_cap = self
                 .rendezvous_scan_next_ms
-                .max(hold_end)
+                .max(tx_hold_end)
+                .max(hs_hold_end)
                 .saturating_add(RENDEZVOUS_SCAN_RX_DEFER_MAX_MS);
             if now < entry_defer_cap && self.radio.is_rx_active() {
                 return;

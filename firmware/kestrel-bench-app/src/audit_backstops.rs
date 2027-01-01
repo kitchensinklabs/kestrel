@@ -14400,3 +14400,146 @@ fn r07_part2_review_2b_entry_rx_defer_survives_holdoff() {
     );
     assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
 }
+
+/// R-07 Part 2 v4 (@claude deep-review follow-ups):
+/// 1. `pending_hs` hold-off cap (`5 s`): an unanswered `pending_hs` to an offline peer (120 s TTL)
+///    holds off scan entry for 5 s after `initiated_ms` to cover Msg2, then allows scanning to
+///    proceed so an offline contact never silences G1 SOS hearing for 2 minutes.
+/// 2. Mutant `R2b` killer: delaying scan entry `>= 1.4 s` via `pending_hs` (with `last_home_tx_ms
+///    == 0`), then clearing `pending_hs = None` while `is_rx_active()` MUST still defer scan entry
+///    (proves `rendezvous_scan_next_ms = now` refresh is live).
+/// 3. Mutant `R2c` killer: jumping straight past `last_home_tx_ms + 2_500` with NO intermediate
+///    poll while `is_rx_active()` MUST still defer scan entry (proves `tx_hold_end` anchor is live).
+/// 4. Mutant `S1` killer: when own SOS is active on G1, scan MUST NEVER enter (preserving
+///    `pre_sos_lora_restore` and operator TX drive).
+#[test]
+fn r07_part2_review_v4_pending_hs_5s_cap_and_r2b_r2c_s1_mutants() {
+    use kestrel_core::crypto::NodeIdentity;
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::routing::RegionId;
+
+    let make_pending_hs = |local: &NodeIdentity, peer_seed: u8, initiated_ms: u64| {
+        let peer = NodeIdentity::from_seeds([peer_seed; 32], [peer_seed ^ 0x5A; 32]).unwrap();
+        let hs = NoiseHandshake::new(
+            local,
+            *peer.node_id(),
+            *peer.ed_pub(),
+            *peer.x_pub(),
+            true,
+            [peer_seed ^ 0x33; 32],
+            None,
+        )
+        .unwrap();
+        PendingHandshake {
+            peer_id: *peer.node_id(),
+            hs,
+            initiated_ms,
+        }
+    };
+
+    // 1. pending_hs 5 s cap (fails before v4 because unbounded pending_hs blocks for 120 s).
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA2; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        // Scheduled scan due at t = 32_000. Open unanswered pending_hs at t = 31_000.
+        g1.pending_hs = Some(make_pending_hs(g1.node.identity(), 0xB2, 31_000));
+        // Inside 5 s cap (+1 s, +4.5 s): MUST stay on home awaiting Msg2.
+        for t in [32_000u64, 35_500] {
+            sh.now.set(t);
+            g1.poll();
+            assert!(
+                !g1.is_rendezvous_scan_active(),
+                "pending_hs within 5 s cap (t={t}) must hold off scan entry"
+            );
+        }
+        // Past 5 s cap (t = 36_100, +5.1 s) while pending_hs is STILL Some (TTL = 120 s):
+        // scan MUST proceed on 869.525 MHz!
+        sh.now.set(36_100);
+        g1.poll();
+        assert!(
+            g1.pending_hs.is_some(),
+            "pending_hs itself stays alive within 120 s TTL"
+        );
+        assert!(
+            g1.is_rendezvous_scan_active(),
+            "v4: unanswered pending_hs past 5 s cap must NOT silence G1 SOS scanning"
+        );
+        assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+    }
+
+    // 2. Mutant R2b killer (`rendezvous_scan_next_ms = now` refresh with last_home_tx_ms == 0).
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA3; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        assert_eq!(g1.last_home_tx_ms, 0);
+        // Hold scan past 32_000 + 1_400 using pending_hs (initiated_ms = 32_000), poll at 33_900
+        // so `rendezvous_scan_next_ms` refreshes to 33_900, then clear pending_hs = None at 34_000
+        // while a home frame is mid-air (`is_rx_active() == true`).
+        g1.pending_hs = Some(make_pending_hs(g1.node.identity(), 0xB3, 32_000));
+        sh.now.set(33_900);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+        g1.pending_hs = None;
+        sh.irq.set(0x0014); // IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID
+        sh.now.set(34_000);
+        g1.poll();
+        assert!(
+            !g1.is_rendezvous_scan_active(),
+            "R2b killer: scan entry must defer while home RX active right after pending_hs clears"
+        );
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+    }
+
+    // 3. Mutant R2c killer (`tx_hold_end` anchor across sparse tick with zero polls during hold-off).
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA4; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        g1.next_beacon_ms = 999_000;
+        g1.last_home_tx_ms = 31_900; // hold_end = 34_400; NO intermediate poll between 10_000 and 34_450!
+        sh.irq.set(0x0014);
+        sh.now.set(34_450);
+        g1.poll();
+        assert!(
+            !g1.is_rendezvous_scan_active(),
+            "R2c killer: sparse tick right after 2.5 s post-TX hold-off must still honor 1.4 s RX deferral"
+        );
+        assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+    }
+
+    // 4. Mutant S1 killer (`!is_distress_active()` guard in `eligible`): own active SOS on G1 must
+    //    NEVER enter listen-scan or clobber `pre_sos_lora_restore`.
+    {
+        let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA5; 32]);
+        sh.now.set(10_000);
+        g1.poll();
+        let _ = take_tx(&sh);
+        assert!(g1.set_tx_power_dbm(9));
+        assert!(g1.arm_sos_countdown(false, 10_000));
+        sh.now.set(20_500);
+        g1.poll();
+        let _ = take_tx(&sh);
+        assert!(g1.open_sos.is_distress_active());
+        g1.pre_sos_lora_restore = Some((9, 16));
+        g1.rendezvous_scan_next_ms = 42_500;
+        for t in [42_500u64, 43_000, 48_000] {
+            sh.now.set(t);
+            g1.poll();
+            let _ = take_tx(&sh);
+            assert!(
+                !g1.is_rendezvous_scan_active(),
+                "S1 killer: own active SOS on G1 must never enter listen-scan (t={t})"
+            );
+        }
+        assert_eq!(
+            g1.pre_sos_lora_restore,
+            Some((9, 16)),
+            "S1 killer: pre_sos_lora_restore must remain untouched while own SOS is active"
+        );
+    }
+}
