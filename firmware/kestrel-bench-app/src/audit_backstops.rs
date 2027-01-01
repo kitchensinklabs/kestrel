@@ -15588,3 +15588,347 @@ fn batch3_a6_4_older_epoch_seq_replay_after_eviction_and_dedup_flush_never_super
     assert_eq!(newest.incident_id, inc3);
     assert_eq!(newest.rescue_state, RescueState::Offerable);
 }
+
+/// High-priority `a6 v3` random-counter exemption (`@claude` `1798771459693`, `@duet` `1798771477966`):
+/// 1. `K_rec` lasting storage-fault path: SOS A (`epoch = 0x8000 | 0x4000, seq = 10`) -> cancel ->
+///    restart in storage fault -> new `K_rec` SOS B with lower random counter
+///    (`epoch = 0x8000 | 0x1000, seq = 2`, new `incident_id`) -> MUST STILL BE SHOWN AND ALARM
+///    (never dropped as `stale_ignored`).
+/// 2. Beacon-only `seq >= 0x8000_0000` is likewise exempt from the `(epoch, seq)` ordering guard.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn batch3_a6_4_krec_random_epoch_and_beacon_only_seq_exempt_from_ordering_guard() {
+    use kestrel_core::open::{
+        OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL,
+    };
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+    use kestrel_node::open_sos::OPEN_TRNG_FAULT_SEQ_BASE;
+
+    let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xF5; 32]);
+    r_sh.now.set(10_000);
+    rescuer.poll();
+    let _ = take_tx(&r_sh);
+
+    // K_rec identity reused across a lasting storage-fault restart.
+    let k_rec = OpenIdentity::derive_from_seeds(&[0xF6; 32], &[0xF7; 32], 0x8000_0001).unwrap();
+    let k_rec_id = *k_rec.open_src_id();
+    let inc_a = [0xAA; 8];
+    let inc_b = [0xBB; 8];
+
+    let build =
+        |id: &OpenIdentity, kind: u8, epoch: u16, seq: u32, inc: [u8; 8], dh: bool, txt: &str| {
+            let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+            let n = id
+                .build_frame(
+                    &OpenFrameParams {
+                        epoch,
+                        seq,
+                        hop_start: 7,
+                        kind,
+                        incident_id: inc,
+                        secs_since_activation: 5,
+                        batt_pct: 90,
+                        battery_critical: false,
+                        triage: [0, 0],
+                        ext: &[],
+                        position: None,
+                        gps_utc: None,
+                        text: txt,
+                        include_dh_key: dh,
+                        challenge_echo: None,
+                    },
+                    LORA_MAX_FRAME_LEN,
+                    &mut buf,
+                )
+                .unwrap();
+            buf[..n].to_vec()
+        };
+
+    // 1. Storage-fault K_rec SOS A at random `(epoch = 0xC000, seq = 10)` -> then CANCEL!
+    let da = build(
+        &k_rec,
+        OPEN_KIND_DISTRESS,
+        0x8000 | 0x4000,
+        10,
+        inc_a,
+        true,
+        "KREC A",
+    );
+    let ca = build(
+        &k_rec,
+        OPEN_KIND_DISTRESS_CANCEL,
+        0x8000 | 0x4000,
+        11,
+        inc_a,
+        false,
+        "KREC A CANCEL",
+    );
+    for (t, f) in [(11_000u64, da), (12_000u64, ca)] {
+        *r_sh.rx.borrow_mut() = f;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(t);
+        rescuer.poll();
+        r_sh.now.set(t + 200);
+        rescuer.poll();
+        let _ = take_tx(&r_sh);
+    }
+    let slot_a = rescuer
+        .open_inbox()
+        .find_distress_by_src_id(&k_rec_id)
+        .unwrap();
+    assert_eq!(slot_a.incident_id, inc_a);
+    assert!(slot_a.cancelled);
+
+    // 2. Victim restarts in lasting storage fault, reuses K_rec, draws LOWER random counter
+    //    `(epoch = 0x9000, seq = 2)` and fresh `inc_b` -> MUST STILL BE SHOWN AND OFFERABLE!
+    let db = build(
+        &k_rec,
+        OPEN_KIND_DISTRESS,
+        0x8000 | 0x1000,
+        2,
+        inc_b,
+        true,
+        "KREC B NEW",
+    );
+    *r_sh.rx.borrow_mut() = db;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(20_000);
+    rescuer.poll();
+    let slot_b = rescuer
+        .open_inbox()
+        .find_distress_by_src_id(&k_rec_id)
+        .expect("a6 v3: new K_rec SOS B with lower random epoch must be shown");
+    assert_eq!(
+        slot_b.incident_id, inc_b,
+        "a6 v3: K_rec random epoch >= 0x8000 must bypass ordering guard so real SOS B is never hidden"
+    );
+    assert!(slot_b.alarm_active);
+    assert!(!slot_b.cancelled);
+    assert_eq!(slot_b.rescue_state, RescueState::Offerable);
+
+    // 3. Beacon-only `seq >= 0x8000_0000` is ALSO exempt from ordering guard even against an
+    //    existing higher-epoch slot under the same key.
+    let v_bf = OpenIdentity::derive_from_seeds(&[0xF8; 32], &[0xF9; 32], 0).unwrap();
+    let v_bf_id = *v_bf.open_src_id();
+    let d_hi = build(
+        &v_bf,
+        OPEN_KIND_DISTRESS,
+        5,
+        10,
+        [0x51; 8],
+        true,
+        "NORMAL EP5",
+    );
+    let c_hi = build(
+        &v_bf,
+        OPEN_KIND_DISTRESS_CANCEL,
+        5,
+        11,
+        [0x51; 8],
+        false,
+        "NORMAL CANCEL",
+    );
+    let d_bo = build(
+        &v_bf,
+        OPEN_KIND_DISTRESS,
+        1,
+        OPEN_TRNG_FAULT_SEQ_BASE + 1,
+        [0x52; 8],
+        false,
+        "BEACON ONLY",
+    );
+    for (t, f) in [(25_000u64, d_hi), (26_000u64, c_hi), (28_000u64, d_bo)] {
+        *r_sh.rx.borrow_mut() = f;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(t);
+        rescuer.poll();
+        r_sh.now.set(t + 200);
+        rescuer.poll();
+        let _ = take_tx(&r_sh);
+    }
+    let bo_slot = rescuer
+        .open_inbox()
+        .find_distress_by_src_id(&v_bf_id)
+        .unwrap();
+    assert_eq!(
+        bo_slot.incident_id, [0x52; 8],
+        "a6 v3: beacon-only seq >= 0x8000_0000 must bypass ordering guard and surface live"
+    );
+    assert!(bo_slot.alarm_active && !bo_slot.cancelled);
+
+    // 4. `@claude` Test 1 & Test 3 + `@duet` live-beaconing check (1798771723447, 1798771741961):
+    //    (a) Live rescue on K_rec incident L1 + random-space replay R1 with lower (epoch, seq):
+    //        L1 stays Live (NOT Left, no teardown) AND BOTH L1 and R1 show in inbox!
+    //    (b) Three captured random-space replays (R1, R2, R3): at most ONE extra slot used!
+    {
+        let (mut r2, sh2) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xFA; 32]);
+        sh2.now.set(10_000);
+        r2.poll();
+        let _ = take_tx(&sh2);
+        let k2 = OpenIdentity::derive_from_seeds(&[0xFB; 32], &[0xFC; 32], 0x8000_0002).unwrap();
+        let k2_id = *k2.open_src_id();
+        let inc_l1 = [0xC1; 8];
+        let inc_r1 = [0xD1; 8];
+        let inc_r2 = [0xD2; 8];
+        let inc_r3 = [0xD3; 8];
+
+        let dl1 = build(
+            &k2,
+            OPEN_KIND_DISTRESS,
+            0x8000 | 0x5000,
+            10,
+            inc_l1,
+            true,
+            "LIVE L1",
+        );
+        *sh2.rx.borrow_mut() = dl1;
+        sh2.irq.set(0x0002);
+        sh2.dio1.set(true);
+        sh2.now.set(11_000);
+        r2.poll();
+        assert!(r2.confirm_rescue_contact(k2_id, 11_100));
+        r2.open_inbox
+            .find_distress_by_src_id_mut(&k2_id)
+            .unwrap()
+            .rescue_state = RescueState::Live;
+        assert!(r2.rescue_attempt.active);
+
+        // Replay R1 with LOWER random counters -> L1 stays Live, BOTH L1 and R1 show!
+        let dr1 = build(
+            &k2,
+            OPEN_KIND_DISTRESS,
+            0x8000 | 0x1000,
+            2,
+            inc_r1,
+            true,
+            "REPLAY R1",
+        );
+        *sh2.rx.borrow_mut() = dr1;
+        sh2.irq.set(0x0002);
+        sh2.dio1.set(true);
+        sh2.now.set(15_000);
+        r2.poll();
+        assert!(
+            r2.rescue_attempt.active,
+            "a6 v3 Test 1: random-space replay must keep Live K_rec rescue running"
+        );
+        let l1_slot = r2
+            .open_inbox()
+            .iter()
+            .find(|s| s.used && s.src_id == k2_id && s.incident_id == inc_l1)
+            .expect("L1 must remain in inbox");
+        assert_eq!(l1_slot.rescue_state, RescueState::Live);
+        assert!(
+            r2.open_inbox()
+                .iter()
+                .any(|s| s.used && s.src_id == k2_id && s.incident_id == inc_r1),
+            "a6 v3 Test 1: both L1 and R1 must show"
+        );
+
+        // Replays R2 and R3 arrive -> total slots for k2 stays capped at 2 (Live + 1 extra)!
+        for (t, inc, ep) in [
+            (17_000u64, inc_r2, 0x8000 | 0x2000),
+            (19_000u64, inc_r3, 0x8000 | 0x3000),
+        ] {
+            let dr = build(&k2, OPEN_KIND_DISTRESS, ep, 1, inc, true, "CAP REPLAY");
+            *sh2.rx.borrow_mut() = dr;
+            sh2.irq.set(0x0002);
+            sh2.dio1.set(true);
+            sh2.now.set(t);
+            r2.poll();
+            sh2.now.set(t + 200);
+            r2.poll();
+            let _ = take_tx(&sh2);
+        }
+        let k2_slots = r2
+            .open_inbox()
+            .iter()
+            .filter(|s| s.used && s.src_id == k2_id)
+            .count();
+        assert_eq!(
+            k2_slots, 2,
+            "a6 v3 Test 3: 3 captured random-space replays must use at most 1 extra slot (Live + 1)"
+        );
+        assert!(r2.rescue_attempt.active);
+    }
+
+    // 5. `@duet` live-beaconing retention check: an unconfirmed real K_rec call that is actively
+    //    beaconing (`direct_rx_count >= 2`) MUST NOT be pushed out by captured old replays!
+    {
+        let (mut r3, sh3) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xFD; 32]);
+        sh3.now.set(10_000);
+        r3.poll();
+        let _ = take_tx(&sh3);
+        let k3 = OpenIdentity::derive_from_seeds(&[0xFE; 32], &[0xEF; 32], 0x8000_0003).unwrap();
+        let k3_id = *k3.open_src_id();
+        let real_inc = [0x61; 8];
+        let build_secs = |epoch: u16, seq: u32, inc: [u8; 8], secs: u32| {
+            let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+            let n = k3
+                .build_frame(
+                    &OpenFrameParams {
+                        epoch,
+                        seq,
+                        hop_start: 7,
+                        kind: OPEN_KIND_DISTRESS,
+                        incident_id: inc,
+                        secs_since_activation: secs,
+                        batt_pct: 90,
+                        battery_critical: false,
+                        triage: [0, 0],
+                        ext: &[],
+                        position: None,
+                        gps_utc: None,
+                        text: "LIVE BEACON",
+                        include_dh_key: true,
+                        challenge_echo: None,
+                    },
+                    LORA_MAX_FRAME_LEN,
+                    &mut buf,
+                )
+                .unwrap();
+            buf[..n].to_vec()
+        };
+        // Real K_rec call beacons twice 30 s apart -> direct_rx_count == 2!
+        for (t, seq, secs) in [(11_000u64, 1u32, 5u32), (41_000u64, 2u32, 35u32)] {
+            *sh3.rx.borrow_mut() = build_secs(0x8000 | 0x2000, seq, real_inc, secs);
+            sh3.irq.set(0x0002);
+            sh3.dio1.set(true);
+            sh3.now.set(t);
+            r3.poll();
+            sh3.now.set(t + 200);
+            r3.poll();
+            let _ = take_tx(&sh3);
+        }
+        // Now flood 3 distinct captured old replays (each direct_rx_count == 1).
+        for (idx, inc) in [[0x71; 8], [0x72; 8], [0x73; 8]].into_iter().enumerate() {
+            let t = 50_000 + (idx as u64) * 2_000;
+            *sh3.rx.borrow_mut() = build_secs(0x8000 | (0x1000 + idx as u16), 1, inc, 5);
+            sh3.irq.set(0x0002);
+            sh3.dio1.set(true);
+            sh3.now.set(t);
+            r3.poll();
+            sh3.now.set(t + 200);
+            r3.poll();
+            let _ = take_tx(&sh3);
+        }
+        assert!(
+            r3.open_inbox()
+                .iter()
+                .any(|s| s.used && s.src_id == k3_id && s.incident_id == real_inc),
+            "a6 v3 (@duet check): actively-beaconing real K_rec call must NEVER be pushed out by captured replays"
+        );
+        assert_eq!(
+            r3.open_inbox()
+                .iter()
+                .filter(|s| s.used && s.src_id == k3_id)
+                .count(),
+            2,
+            "a6 v3: actively-beaconing call + at most 1 extra unordered slot"
+        );
+    }
+}
