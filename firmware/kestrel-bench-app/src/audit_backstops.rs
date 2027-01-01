@@ -14359,3 +14359,44 @@ fn r07_part2_review_4_separate_relay_airtime_and_no_power_boost() {
         );
     }
 }
+
+/// R-07 Part 2 review #2b (@neon edge-case catch): when `awaiting_reply` (`2.5 s` post-TX
+/// hold-off) or `home_tx_due` delays scan entry by `>= 1.4 s` past `rendezvous_scan_next_ms`,
+/// scan entry MUST still honor the bounded `1.4 s` `is_rx_active()` deferral once the hold-off
+/// clears so a tail `ACK_RECEIPT` / `DM_HS_MSG2` is never chopped mid-air, AND still enter
+/// fail-closed after the `1.4 s` cap if IRQ stays latched.
+#[test]
+fn r07_part2_review_2b_entry_rx_defer_survives_holdoff() {
+    use kestrel_core::routing::RegionId;
+
+    let (mut g1, sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xA1; 32]);
+    sh.now.set(10_000);
+    g1.poll();
+    let _ = take_tx(&sh);
+    // Scheduled scan entry is at t = 32_000. Trigger a non-beacon home TX at t = 31_900 so the
+    // 2.5 s post-TX hold-off extends to t = 34_400 (+2_400 ms past 32_000, > 1_400 ms cap!).
+    g1.last_home_tx_ms = 31_900;
+    for t in [32_000u64, 33_000, 34_300] {
+        sh.now.set(t);
+        g1.poll();
+        assert!(!g1.is_rendezvous_scan_active());
+    }
+    // Hold-off clears at t = 34_400 while a tail reply is already receiving on home!
+    sh.irq.set(0x0014); // IRQ_PREAMBLE_DETECTED | IRQ_HEADER_VALID
+    sh.now.set(34_450);
+    g1.poll();
+    assert!(
+        !g1.is_rendezvous_scan_active(),
+        "Review #2b: scan entry must still defer while home RX is active right after 2.5 s post-TX hold-off"
+    );
+    assert_eq!(g1.lora_cfg.frequency_hz, 868_100_000);
+
+    // Bounded 1_400 ms cap must still expire so latched IRQ cannot starve scanning forever.
+    sh.now.set(35_900);
+    g1.poll();
+    assert!(
+        g1.is_rendezvous_scan_active(),
+        "Review #2b: latched RX IRQ past bounded 1_400 ms post-holdoff cap must still enter scan"
+    );
+    assert_eq!(g1.lora_cfg.frequency_hz, 869_525_000);
+}
