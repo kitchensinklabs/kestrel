@@ -16510,3 +16510,322 @@ fn batch3_a6_4_v5_krec_restart_resume_lower_random_epoch_still_advances_freshnes
         "a6 v5: resumed K_rec call with lower random epoch must stay shown when another fake arrives"
     );
 }
+
+/// Double-fault beacon-only Fix (b) v2 (stacked cleanly on `a6 v5` unified
+/// `push_verified_de01_ordered`, `@duet` 1798772807522 & 1798773524431, `@duet-two` 1798772781789 &
+/// 1798773501074):
+/// 1. Boot 2 restarting at `seq = BASE + 1` AFTER Boot 1 cancelled at `seq = BASE + 2` (same key +
+///    same fallback `incident_id`, strictly LOWER seq!) MUST bypass both the `a6` early return and
+///    cancel suppression, clear `cancelled = false`, surface live & alarm, and NEVER open a rescue
+///    session (tested end-to-end through `BenchApp::poll()`).
+/// 2. Uncancelled Boot 2 restarting at `seq = BASE + 1` after Boot 1 reached `BASE + 5` MUST bypass
+///    the `a6 v4` early return, advance `rx_ms`, and reset `slot.open_seq = BASE + 1`, while exact
+///    same-seq repeats still do not advance `rx_ms`.
+/// 3. Positive control: normal persisted `DISTRESS` (`seq < 0x8000_0000`) for a cancelled incident
+///    STAYS cancelled and suppressed!
+#[test]
+fn double_fault_beacon_only_v2_boot2_base_plus_1_after_cancel_at_base_plus_2_and_uncancelled_restart(
+) {
+    use kestrel_core::open::{
+        OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL,
+    };
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+    use kestrel_node::open_sos::OPEN_TRNG_FAULT_SEQ_BASE;
+
+    let (mut rx, r_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xC4; 32]);
+    r_sh.now.set(10_000);
+    rx.poll();
+    let _ = take_tx(&r_sh);
+
+    let v = OpenIdentity::derive_from_seeds(&[0xC5; 32], &[0xC6; 32], 0).unwrap();
+    let v_id = *v.open_src_id();
+    let fallback_inc = [0xDF; 8];
+    let build = |kind: u8, epoch: u16, seq: u32, inc: [u8; 8], dh: bool, txt: &str| {
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = v
+            .build_frame(
+                &OpenFrameParams {
+                    epoch,
+                    seq,
+                    hop_start: 7,
+                    kind,
+                    incident_id: inc,
+                    secs_since_activation: 5,
+                    batt_pct: 80,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: txt,
+                    include_dh_key: dh,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut buf,
+            )
+            .unwrap();
+        buf[..n].to_vec()
+    };
+
+    // 1. End-to-end through `BenchApp::poll()`:
+    //    Receiver sees Boot 1 beacon-only DISTRESS (`BASE + 3`), then CANCEL at `BASE + 4`,
+    //    then Boot 2 reboots in double-fault and restarts at strictly LOWER `seq = BASE + 1`
+    //    with the SAME `open_pub` and SAME fallback `incident_id`!
+    //    (Using `BASE + 3` -> `BASE + 4` -> `BASE + 1` ensures `BASE + 1` is both strictly lower
+    //    than the cancel seq AND not already sitting in boot-1 `distress_dedup`!)
+    let b1_d = build(
+        OPEN_KIND_DISTRESS,
+        1,
+        OPEN_TRNG_FAULT_SEQ_BASE + 3,
+        fallback_inc,
+        false,
+        "DF BOOT1",
+    );
+    let b1_c = build(
+        OPEN_KIND_DISTRESS_CANCEL,
+        1,
+        OPEN_TRNG_FAULT_SEQ_BASE + 4,
+        fallback_inc,
+        false,
+        "DF CANCEL",
+    );
+    for (t, f) in [(11_000u64, b1_d), (12_000u64, b1_c)] {
+        *r_sh.rx.borrow_mut() = f;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(t);
+        rx.poll();
+        r_sh.now.set(t + 200);
+        rx.poll();
+        let _ = take_tx(&r_sh);
+    }
+    let cancelled_slot = rx.open_inbox().find_distress_by_src_id(&v_id).unwrap();
+    assert!(cancelled_slot.cancelled);
+    assert!(!cancelled_slot.alarm_active);
+
+    // Boot 2 restarts at `BASE + 1` (< `BASE + 4` cancel seq!) -> MUST surface live and alarm!
+    let b2_d = build(
+        OPEN_KIND_DISTRESS,
+        1,
+        OPEN_TRNG_FAULT_SEQ_BASE + 1,
+        fallback_inc,
+        false,
+        "DF BOOT2 BASE+1",
+    );
+    *r_sh.rx.borrow_mut() = b2_d;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(20_000);
+    rx.poll();
+    let live_slot = rx.open_inbox().find_distress_by_src_id(&v_id).unwrap();
+    assert!(
+        !live_slot.cancelled,
+        "DF v2: boot 2 BASE+1 after cancel at BASE+4 MUST clear cancelled"
+    );
+    assert!(
+        live_slot.alarm_active,
+        "DF v2: boot 2 BASE+1 must re-raise SOS alarm"
+    );
+    assert_eq!(live_slot.rx_ms, 20_000);
+    assert_eq!(live_slot.open_seq, OPEN_TRNG_FAULT_SEQ_BASE + 1);
+    assert!(!live_slot.has_x25519);
+    assert_eq!(live_slot.rescue_state, RescueState::Idle);
+    assert!(
+        !rx.confirm_rescue_contact(v_id, 20_100),
+        "DF v2: beacon-only SOS must NEVER open a rescue session"
+    );
+
+    // 2. Direct inbox test: Boot 1 CANCEL at `BASE + 2`, Boot 2 `BASE + 1` -> surfaces live;
+    //    uncancelled Boot 1 at `BASE + 5`, Boot 2 restarts at `BASE + 1` -> advances `rx_ms`,
+    //    resets `open_seq = BASE + 1`, exact repeat `BASE + 1` does NOT advance `rx_ms`, and
+    //    `BASE + 2` DOES advance `rx_ms`!
+    let mut inbox = OpenInboxRing::<4>::new();
+    let ed_pub = *v.open_pub();
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        v_id,
+        Some(&ed_pub),
+        None,
+        fallback_inc,
+        0,
+        5,
+        80,
+        None,
+        "B1",
+        10_000,
+        true,
+        true,
+        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 1)),
+    );
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS_CANCEL,
+        v_id,
+        Some(&ed_pub),
+        None,
+        fallback_inc,
+        0,
+        10,
+        80,
+        None,
+        "C1",
+        12_000,
+        false,
+        true,
+        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 2)),
+    );
+    assert!(inbox.find_distress_by_src_id(&v_id).unwrap().cancelled);
+    // Boot 2 sends `BASE + 1` (< `BASE + 2` cancel) -> lifts cancel and sets rx_ms = 20_000!
+    let r_b2 = inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        v_id,
+        Some(&ed_pub),
+        None,
+        fallback_inc,
+        0,
+        5,
+        79,
+        None,
+        "B2 BASE+1",
+        20_000,
+        true,
+        true,
+        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 1)),
+    );
+    assert!(r_b2.alarm_active);
+    let s = inbox.find_distress_by_src_id(&v_id).unwrap();
+    assert!(!s.cancelled && s.alarm_active && s.rx_ms == 20_000);
+    // Advance to `BASE + 5` at 30 s, then simulate uncancelled Boot 3 restarting at `BASE + 1` at 40 s!
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        v_id,
+        Some(&ed_pub),
+        None,
+        fallback_inc,
+        0,
+        25,
+        78,
+        None,
+        "B2 BASE+5",
+        30_000,
+        true,
+        true,
+        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 5)),
+    );
+    let r_b3 = inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        v_id,
+        Some(&ed_pub),
+        None,
+        fallback_inc,
+        0,
+        5,
+        77,
+        None,
+        "B3 BASE+1",
+        40_000,
+        true,
+        true,
+        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 1)),
+    );
+    assert!(r_b3.alarm_active);
+    let s3 = inbox.find_distress_by_src_id(&v_id).unwrap();
+    assert_eq!(
+        s3.rx_ms, 40_000,
+        "DF v2: uncancelled boot 3 restarting at BASE+1 (< BASE+5) MUST advance rx_ms"
+    );
+    assert_eq!(s3.open_seq, OPEN_TRNG_FAULT_SEQ_BASE + 1);
+    // Exact repeat `BASE + 1` at 45 s does NOT advance `rx_ms`; `BASE + 2` at 50 s DOES!
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        v_id,
+        Some(&ed_pub),
+        None,
+        fallback_inc,
+        0,
+        5,
+        77,
+        None,
+        "B3 DUP",
+        45_000,
+        true,
+        true,
+        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 1)),
+    );
+    assert_eq!(inbox.find_distress_by_src_id(&v_id).unwrap().rx_ms, 40_000);
+    inbox.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        v_id,
+        Some(&ed_pub),
+        None,
+        fallback_inc,
+        0,
+        15,
+        76,
+        None,
+        "B3 BASE+2",
+        50_000,
+        true,
+        true,
+        Some((1, OPEN_TRNG_FAULT_SEQ_BASE + 2)),
+    );
+    assert_eq!(inbox.find_distress_by_src_id(&v_id).unwrap().rx_ms, 50_000);
+
+    // 3. Control: normal persisted incident (`seq < 0x8000_0000`) stays cancelled even on higher seq!
+    let normal_inc = [0x99; 8];
+    let mut inbox_ctrl = OpenInboxRing::<4>::new();
+    inbox_ctrl.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        v_id,
+        Some(&ed_pub),
+        Some(*v.open_x25519()),
+        normal_inc,
+        12,
+        5,
+        90,
+        None,
+        "NORM",
+        10_000,
+        true,
+        true,
+        Some((1, 1)),
+    );
+    inbox_ctrl.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS_CANCEL,
+        v_id,
+        Some(&ed_pub),
+        None,
+        normal_inc,
+        12,
+        10,
+        90,
+        None,
+        "NORM CANCEL",
+        12_000,
+        false,
+        true,
+        Some((1, 2)),
+    );
+    inbox_ctrl.push_verified_de01_ordered(
+        OPEN_KIND_DISTRESS,
+        v_id,
+        Some(&ed_pub),
+        Some(*v.open_x25519()),
+        normal_inc,
+        12,
+        15,
+        90,
+        None,
+        "NORM LATER",
+        15_000,
+        true,
+        true,
+        Some((1, 3)),
+    );
+    let ctrl_s = inbox_ctrl.find_distress_by_src_id(&v_id).unwrap();
+    assert!(
+        ctrl_s.cancelled && !ctrl_s.alarm_active,
+        "Control: normal seq < 0x8000_0000 must stay cancelled after DISTRESS_CANCEL"
+    );
+}
