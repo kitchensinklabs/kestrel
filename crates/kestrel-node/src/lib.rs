@@ -529,6 +529,9 @@ pub struct KestrelNode<
     defer_tx_accounting: bool,
     lora_tx_enabled: bool,
     last_promoted_peer: Option<[u8; 8]>,
+    /// Peer ID of the oldest heartbeat-held `Private` DM slot reclaimed to make room for a rescue
+    /// DM (`R-07 Part 1 v4b Q1`), cleared when read via [`Self::take_last_reclaimed_held_dm_peer`].
+    last_reclaimed_held_dm_peer: Option<[u8; 8]>,
     /// Optional caller-supplied protected peer IDs (e.g., active post-SOS rescue responders)
     /// shielded from `KeyStore` `Observed` LRU eviction, `NeighborTable` eviction, and DM session
     /// eviction/idle reaping (`F-05`, zero coupling to `open_sos`).
@@ -689,6 +692,7 @@ impl<
             defer_tx_accounting: false,
             lora_tx_enabled: true,
             last_promoted_peer: None,
+            last_reclaimed_held_dm_peer: None,
             sos_protected_peers: [None; 2],
             open_src_id: None,
             open_epoch: 1,
@@ -2372,6 +2376,12 @@ impl<
             .poll_due_retry(now_ms, &mut self.next_hops, out)
     }
 
+    /// Take and clear the peer ID of any heartbeat-held `Private` DM slot reclaimed by the most
+    /// recent rescue DM transmission (`R-07 Part 1 v4b Q1`).
+    pub fn take_last_reclaimed_held_dm_peer(&mut self) -> Option<[u8; 8]> {
+        self.last_reclaimed_held_dm_peer.take()
+    }
+
     /// Poll for a reliable DM whose final attempt (#3) has genuinely timed out without an ACK (`KC-04`).
     pub fn poll_reliable_dm_exhausted(&mut self, now_ms: u64) -> Option<[u8; 8]> {
         self.reliable_dm.poll_exhausted(now_ms)
@@ -3979,7 +3989,8 @@ impl<
                         .saturating_add(effective_relays.saturating_mul(per_hop_rtt))
                         .saturating_add(jitter)
                 };
-                if !self.reliable_dm.track_with_session_kind(
+                self.last_reclaimed_held_dm_peer = None;
+                let (tracked, evicted_peer) = self.reliable_dm.track_with_session_kind_evict(
                     peer_id,
                     epoch,
                     seq,
@@ -3989,9 +4000,12 @@ impl<
                     via_ble,
                     kind == DmTrafficKind::RecoverySkdReply,
                     session_kind,
-                ) {
+                );
+                if !tracked {
                     self.security_counters.table_full_drops =
                         self.security_counters.table_full_drops.saturating_add(1);
+                } else if evicted_peer.is_some() {
+                    self.last_reclaimed_held_dm_peer = evicted_peer;
                 }
             }
         }
