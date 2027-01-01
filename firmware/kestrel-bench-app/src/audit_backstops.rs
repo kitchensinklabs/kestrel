@@ -21224,3 +21224,141 @@ fn handshake_msg1_short_or_wrong_len_junk_does_not_burn_limiter_slots() {
         );
     }
 }
+
+/// Rescuer ACK fallback without active SOS target (`bench lib.rs:11631-11642` & `8317-8327`):
+/// When a configured-region rescuer with an `OpenRescueInitiator` session receives a victim
+/// `want_ack=true` DM while `active_sos_rescue_rf_for_peer` returns `None` (e.g., inbox entry
+/// transitioned to `Left` / expired), it MUST send an ordinary home-preset `ACK_RECEIPT`
+/// (`TxClass::Local`, `SOS_TARGET_NONE`) rather than `TxClass::SosRescueDm + SOS_TARGET_NONE`
+/// (which `poll_tx_queue` unconditionally drops with `sos_slot_missing_preset`).
+#[test]
+fn rescuer_ack_without_active_sos_target_sends_ordinary_home_ack() {
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xD6; 32]);
+    let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xD7; 32]);
+    v_sh.now.set(5_000);
+    victim.poll();
+    r_sh.now.set(5_000);
+    rescuer.poll();
+    let _ = take_tx(&v_sh);
+    let _ = take_tx(&r_sh);
+
+    assert!(victim.arm_sos_countdown(false, 10_000));
+    v_sh.now.set(20_500);
+    victim.poll();
+    let _ = take_tx(&v_sh);
+
+    let v_open = victim.open_identity.as_ref().unwrap();
+    let v_open_src = *v_open.open_src_id();
+    let v_inc = victim.open_sos.persisted_state().incident_id;
+    let r_nid = *rescuer.node.identity().node_id();
+
+    let mut hi = NoiseHandshake::new_open_rescue_initiator(
+        rescuer.node.identity(),
+        v_open_src,
+        v_inc,
+        *v_open.open_pub(),
+        *v_open.open_x25519(),
+        [0x61; 32],
+    )
+    .unwrap();
+    let mut hr =
+        NoiseHandshake::new_open_rescue_responder(v_open, v_inc, r_nid, [0x62; 32]).unwrap();
+    let imm = [0x42u8; 20];
+    let mut m1 = [0u8; 256];
+    let l1 = hi
+        .write_open_rescue_msg1_bound(rescuer.node.identity(), &imm, &mut m1)
+        .unwrap();
+    let _ = hr.read_open_rescue_msg1_bound(&imm, &m1[..l1]).unwrap();
+    let mut m2 = [0u8; 96];
+    let (l2, sr) = hr.write_msg2_bound(&imm, &[], &mut m2).unwrap();
+    let mut pt = [0u8; 32];
+    let (_, si) = hi.try_read_msg2_bound(&imm, &m2[..l2], &mut pt).unwrap();
+
+    victim
+        .node
+        .install_open_rescue_dm_session(r_nid, 1, sr, 21_000)
+        .unwrap();
+    victim.node.set_open_identity(Some(v_open_src), 2);
+    victim.node.set_sos_protected_peers([Some(r_nid), None]);
+    rescuer
+        .node
+        .install_open_rescue_initiator_session_at(v_open_src, si, 1, 1, 21_000)
+        .unwrap();
+
+    // Rescuer has NO active-RF inbox slot for `v_open_src` (`active_sos_rescue_rf_for_peer` == None).
+    assert!(rescuer
+        .active_sos_rescue_rf_for_peer(&v_open_src, 25_000)
+        .is_none());
+
+    // Victim sends a want_ack=true rescue DM to rescuer.
+    let mut cbor = [0u8; 64];
+    let cbor_len = encode_text_cbor(1, "VICTIM_PING", &mut cbor).unwrap();
+    let mut dm_frame = [0u8; LORA_MAX_FRAME_LEN];
+    let dm_len = victim
+        .node
+        .send_sos_rescue_dm(
+            r_nid,
+            &cbor[..cbor_len],
+            3,
+            true,
+            None,
+            25_000,
+            &mut dm_frame,
+        )
+        .unwrap();
+
+    // Feed victim DM to rescuer on home preset, then advance past the 80..140 ms ACK jitter window.
+    r_sh.out.borrow_mut().clear();
+    let _ = take_tx(&r_sh);
+    *r_sh.rx.borrow_mut() = dm_frame[..dm_len].to_vec();
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(25_050);
+    rescuer.poll();
+
+    let mut ack_frames = std::vec::Vec::new();
+    for step in 1..=5u64 {
+        r_sh.now.set(25_050 + step * 100);
+        rescuer.poll();
+        for f in take_tx(&r_sh) {
+            if FrameHeader::decode(&f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::AckReceipt)
+            {
+                ack_frames.push(f);
+            }
+        }
+    }
+    let log = r_sh.out.borrow().clone();
+    assert!(
+        !log.contains("sos_slot_missing_preset"),
+        "rescuer ACK without active SOS target MUST NOT drop with sos_slot_missing_preset, got: {log}"
+    );
+    assert_eq!(
+        ack_frames.len(),
+        1,
+        "rescuer MUST transmit an ordinary home-preset ACK_RECEIPT, got {} ACKs; log: {log}",
+        ack_frames.len()
+    );
+
+    // Victim must verify the home-preset ACK and clear its pending reliable DM.
+    assert!(victim.node.has_pending_reliable_dm_for_kind(
+        &r_nid,
+        kestrel_node::DmSessionKind::OpenRescueResponder,
+    ));
+    *v_sh.rx.borrow_mut() = ack_frames.pop().unwrap();
+    v_sh.irq.set(0x0002);
+    v_sh.dio1.set(true);
+    v_sh.now.set(25_700);
+    victim.poll();
+    assert!(
+        !victim.node.has_pending_reliable_dm_for_kind(
+            &r_nid,
+            kestrel_node::DmSessionKind::OpenRescueResponder,
+        ),
+        "victim MUST accept rescuer's home-preset ACK and clear its pending rescue DM"
+    );
+}
