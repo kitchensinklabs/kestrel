@@ -149,6 +149,8 @@ espflash flash --chip esp32p4 target/riscv32imafc-unknown-none-elf/release/kestr
 | `txpwr <dbm>` | Adjust SX1262 chip drive power (`-9..=max_drive`, reports both chip drive and connector output dBm; also available in default builds over authenticated `Noise_XX` companion) |
 | `factory_reset` | Erase `KENC` v1 flash sectors (`0x9000..0xE000`) so next boot provisions fresh keys (production builds also support holding the board button 5 s in fault mode or `./tools/flash.sh <board> --erase-kenc`) |
 
+> **T-Echo / T-Echo Lite `bench-dev` FLASH trim (`slim-bench-cli`):** To stay comfortably within the nRF52840 1 MiB FLASH budget, `techo,bench-dev` and `techo-lite,bench-dev` omit the following plaintext-only lab commands: `kb`, `dsi_stat`, `off_branding`, `panic_test`, `ble_gw`, `admin_allow`, `admin_status`, `admin_chal`, `admin_role`, `admin_rekey`, `gw_bridge`, `gw_rule_add`, `gw_rule_del`, `gw_rule_list`, `bridge`, `group_bridge`, `dm_bridge`, `loc`, `time`, `tz`, `relayed`, `link_probe`, `save_peers`, `save_groups`, `save_replay`, and `target`. Production firmware, `json_state`, `fb_snap`, hardware `gnss`, full `DM_TX`/`ACK_RX` serial lines, and the encrypted `@KS` companion (`kestrel-cli` / Kestrel Console) remain fully intact.
+
 ## Zero-Trust `Noise_XX` Companion CLI (`kestrel-cli`)
 
 All firmware images also run an RFC-0005 §2 `Noise_XX_25519_ChaChaPoly_BLAKE2s` companion server (`@KS` framed lines) over USB-Serial/UART that displays the 6-digit pairing SAS on attached OLED/TFT displays and persists bonded companion keys inside `KENC` v1 flash:
