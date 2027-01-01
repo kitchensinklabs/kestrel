@@ -59,12 +59,12 @@ pub enum RescueState {
 }
 
 impl RescueState {
-    /// `true` while the entry MUST NOT be evicted from the Open inbox (`DE-01 v1.5 §2.1`).
+    /// `true` while the entry MUST NOT be evicted from the Open inbox (`DE-01 v1.5 §2.1`, `a6-3`).
     #[must_use]
     pub const fn is_protected(self) -> bool {
         matches!(
             self,
-            Self::Pending | Self::ConnectedUnconfirmed | Self::Live
+            Self::Armed | Self::Pending | Self::ConnectedUnconfirmed | Self::Live
         )
     }
 
@@ -904,38 +904,43 @@ impl<const N: usize> OpenInboxRing<N> {
         }
     }
 
+    fn find_distress_slot_idx(&self, src_id: &[u8; 8]) -> Option<usize> {
+        let mut best: Option<(u8, u64, usize)> = None;
+        for (i, s) in self.slots.iter().enumerate() {
+            if !s.used || s.kind != OPEN_KIND_DISTRESS || &s.src_id != src_id {
+                continue;
+            }
+            // Batch 3 a6-2: rank live incidents strictly ahead of stale cancelled/superseded
+            // (`Left`) slots sharing the same `src_id` so a victim's re-raised SOS is always
+            // selected by `confirm_rescue_contact` and rescuer polling.
+            let rank = if !s.cancelled && s.rescue_state.is_active_rf() {
+                3
+            } else if !s.cancelled && s.rescue_state == RescueState::Offerable {
+                2
+            } else if !s.cancelled && s.rescue_state != RescueState::Left {
+                1
+            } else {
+                0
+            };
+            let cand = (rank, s.rx_ms, i);
+            if best.is_none_or(|b| cand > b) {
+                best = Some(cand);
+            }
+        }
+        best.map(|(_, _, idx)| idx)
+    }
+
     /// Look up the most relevant cached `DISTRESS` entry for `src_id` (preferring an active rescue
-    /// slot if multiple incidents exist).
+    /// slot, then live `Offerable` / non-cancelled incidents ahead of stale cancelled/`Left` slots).
     #[must_use]
     pub fn find_distress_by_src_id(&self, src_id: &[u8; 8]) -> Option<&OpenInboxEntry> {
-        self.slots
-            .iter()
-            .find(|s| {
-                s.used
-                    && s.kind == OPEN_KIND_DISTRESS
-                    && &s.src_id == src_id
-                    && s.rescue_state.is_active_rf()
-            })
-            .or_else(|| {
-                self.slots
-                    .iter()
-                    .find(|s| s.used && s.kind == OPEN_KIND_DISTRESS && &s.src_id == src_id)
-            })
+        let idx = self.find_distress_slot_idx(src_id)?;
+        self.slots.get(idx)
     }
 
     /// Mutably look up the most relevant cached `DISTRESS` entry for `src_id`.
     pub fn find_distress_by_src_id_mut(&mut self, src_id: &[u8; 8]) -> Option<&mut OpenInboxEntry> {
-        let active_idx = self.slots.iter().position(|s| {
-            s.used
-                && s.kind == OPEN_KIND_DISTRESS
-                && &s.src_id == src_id
-                && s.rescue_state.is_active_rf()
-        });
-        let idx = active_idx.or_else(|| {
-            self.slots
-                .iter()
-                .position(|s| s.used && s.kind == OPEN_KIND_DISTRESS && &s.src_id == src_id)
-        })?;
+        let idx = self.find_distress_slot_idx(src_id)?;
         self.slots.get_mut(idx)
     }
 

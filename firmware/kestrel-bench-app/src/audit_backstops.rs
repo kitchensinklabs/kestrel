@@ -15090,3 +15090,231 @@ fn r07_part2_followup_4_failed_exit_rendezvous_scan_recovers_to_home_via_f09() {
     assert_eq!(app.lora_cfg.preamble_syms, 8);
     assert!(app.pre_sos_lora_restore.is_none());
 }
+
+/// Batch 3 finding `a6-2` (High): when a victim cancels (or has a superseded) Incident 1 and
+/// later raises Incident 2 under the same `open_ed_pub` / `src_id`, `find_distress_by_src_id`
+/// MUST return the live `Offerable` Incident 2 rather than the stale cancelled/`Left` Slot 0 so
+/// `confirm_rescue_contact` succeeds and arms the new incident.
+#[test]
+fn batch3_a6_2_confirm_succeeds_for_new_incident_after_cancel_or_supersede() {
+    use kestrel_core::open::{
+        OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS, OPEN_KIND_DISTRESS_CANCEL,
+    };
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::LORA_MAX_FRAME_LEN;
+
+    let build_open = |id: &OpenIdentity, kind: u8, inc: [u8; 8], seq: u32, text: &str| {
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq,
+                    hop_start: 7,
+                    kind,
+                    incident_id: inc,
+                    secs_since_activation: 5,
+                    batt_pct: 90,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text,
+                    include_dh_key: kind == OPEN_KIND_DISTRESS,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut buf,
+            )
+            .unwrap();
+        buf[..n].to_vec()
+    };
+
+    // Case 1: Victim sends Incident 1 -> Victim cancels Incident 1 (slot 0 cancelled/Left) ->
+    // Victim raises Incident 2 under the same open key (slot 1 Offerable) -> confirm MUST succeed!
+    {
+        let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD1; 32]);
+        r_sh.now.set(10_000);
+        rescuer.poll();
+        let _ = take_tx(&r_sh);
+        let v_id = OpenIdentity::derive_from_seeds(&[0xD2; 32], &[0xD3; 32], 0).unwrap();
+        let v_open_id = *v_id.open_src_id();
+        let inc1 = [0x11; 8];
+        let inc2 = [0x22; 8];
+
+        let d1 = build_open(&v_id, OPEN_KIND_DISTRESS, inc1, 1, "INC1");
+        *r_sh.rx.borrow_mut() = d1;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(11_000);
+        rescuer.poll();
+
+        let c1 = build_open(&v_id, OPEN_KIND_DISTRESS_CANCEL, inc1, 2, "CANCEL1");
+        *r_sh.rx.borrow_mut() = c1;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(12_000);
+        rescuer.poll();
+
+        let d2 = build_open(&v_id, OPEN_KIND_DISTRESS, inc2, 3, "INC2");
+        *r_sh.rx.borrow_mut() = d2;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(15_000);
+        rescuer.poll();
+
+        assert!(
+            rescuer.confirm_rescue_contact(v_open_id, 15_500),
+            "a6-2 (cancel-then-reraise): confirm_rescue_contact MUST arm new Incident 2 instead of hitting stale cancelled Slot 0"
+        );
+        let armed = rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap();
+        assert_eq!(armed.incident_id, inc2);
+        assert_eq!(armed.rescue_state, RescueState::Armed);
+    }
+
+    // Case 2: Rescuer MISSED Incident 1's CANCEL repeat; Victim raises Incident 2 under the same
+    // open key (superseding Slot 0 to `Left`, inserting Slot 1 `Offerable`) -> confirm MUST succeed!
+    {
+        let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xD4; 32]);
+        r_sh.now.set(10_000);
+        rescuer.poll();
+        let _ = take_tx(&r_sh);
+        let v_id = OpenIdentity::derive_from_seeds(&[0xD5; 32], &[0xD6; 32], 0).unwrap();
+        let v_open_id = *v_id.open_src_id();
+        let inc1 = [0x33; 8];
+        let inc2 = [0x44; 8];
+
+        let d1 = build_open(&v_id, OPEN_KIND_DISTRESS, inc1, 1, "INC1");
+        *r_sh.rx.borrow_mut() = d1;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(11_000);
+        rescuer.poll();
+
+        let d2 = build_open(&v_id, OPEN_KIND_DISTRESS, inc2, 2, "INC2");
+        *r_sh.rx.borrow_mut() = d2;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(15_000);
+        rescuer.poll();
+
+        assert!(
+            rescuer.confirm_rescue_contact(v_open_id, 15_500),
+            "a6-2 (missed-cancel-supersede): confirm_rescue_contact MUST arm new Incident 2 instead of hitting stale Left Slot 0"
+        );
+        let armed = rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_open_id)
+            .unwrap();
+        assert_eq!(armed.incident_id, inc2);
+        assert_eq!(armed.rescue_state, RescueState::Armed);
+    }
+}
+
+/// Batch 3 finding `a6-3` (Medium): an `Armed` inbox entry MUST be eviction-protected just like
+/// `Pending` / `ConnectedUnconfirmed` / `Live` so a burst of 4+ other Open frames during the
+/// `< 5 s` pre-Msg1 jitter window cannot evict the `Armed` entry and strand `rescue_attempt`.
+#[test]
+fn batch3_a6_3_armed_inbox_entry_protected_from_eviction_and_cannot_strand_rescue() {
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS};
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, LORA_MAX_FRAME_LEN};
+
+    assert!(
+        RescueState::Armed.is_protected(),
+        "a6-3: RescueState::Armed must be eviction-protected"
+    );
+
+    let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Us915Wide500k as u8), [0xE1; 32]);
+    r_sh.now.set(10_000);
+    rescuer.poll();
+    let _ = take_tx(&r_sh);
+
+    let make_distress = |seed: u8, inc_byte: u8| {
+        let id = OpenIdentity::derive_from_seeds(&[seed; 32], &[seed ^ 0x5A; 32], 0).unwrap();
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = id
+            .build_frame(
+                &OpenFrameParams {
+                    epoch: 1,
+                    seq: 1,
+                    hop_start: 7,
+                    kind: OPEN_KIND_DISTRESS,
+                    incident_id: [inc_byte; 8],
+                    secs_since_activation: 5,
+                    batt_pct: 90,
+                    battery_critical: false,
+                    triage: [0, 0],
+                    ext: &[],
+                    position: None,
+                    gps_utc: None,
+                    text: "SOS FLOOD",
+                    include_dh_key: true,
+                    challenge_echo: None,
+                },
+                LORA_MAX_FRAME_LEN,
+                &mut buf,
+            )
+            .unwrap();
+        (*id.open_src_id(), buf[..n].to_vec())
+    };
+
+    // Victim A arrives and operator confirms -> slot enters RescueState::Armed (waiting on jitter).
+    let (v_a_id, d_a) = make_distress(0xE2, 0xA1);
+    *r_sh.rx.borrow_mut() = d_a;
+    r_sh.irq.set(0x0002);
+    r_sh.dio1.set(true);
+    r_sh.now.set(11_000);
+    rescuer.poll();
+    assert!(rescuer.confirm_rescue_contact(v_a_id, 11_100));
+    assert_eq!(
+        rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_a_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::Armed
+    );
+
+    // Flood 5 distinct other DISTRESS frames within 200 ms (during the Armed pre-Msg1 window).
+    for i in 0..5u8 {
+        let (_, df) = make_distress(0xE3 + i, 0xB1 + i);
+        *r_sh.rx.borrow_mut() = df;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(11_200 + u64::from(i) * 30);
+        rescuer.poll();
+    }
+
+    // Victim A's Armed entry MUST still be in the inbox and MUST progress to Pending & emit Msg1!
+    let still_there = rescuer.open_inbox().find_distress_by_src_id(&v_a_id);
+    assert!(
+        still_there.is_some(),
+        "a6-3: Armed inbox entry MUST NOT be evicted by incoming DISTRESS burst"
+    );
+    assert_eq!(still_there.unwrap().rescue_state, RescueState::Armed);
+
+    let _ = take_tx(&r_sh);
+    r_sh.now.set(17_000);
+    rescuer.poll();
+    let sent = take_tx(&r_sh);
+    assert!(
+        sent.iter().any(|f| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::DmHandshake)
+        }),
+        "a6-3: protected Armed entry must progress and emit rescue Msg1 once jitter expires"
+    );
+    assert_eq!(
+        rescuer
+            .open_inbox()
+            .find_distress_by_src_id(&v_a_id)
+            .unwrap()
+            .rescue_state,
+        RescueState::Pending
+    );
+}
