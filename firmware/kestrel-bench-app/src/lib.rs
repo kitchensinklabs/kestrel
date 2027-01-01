@@ -11493,7 +11493,7 @@ impl<
                         "ACK VERIFIED"
                     });
                 }
-                #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
+                #[cfg(feature = "debug-plaintext-cli")]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
                     "[KESTREL ACK_RX] from={} ack_epoch={} ack_seq={} sack=0x{:04x} cleared={} hops_obs={} rx_hops={} rssi={} snr={}",
@@ -11507,7 +11507,7 @@ impl<
                     rssi_dbm,
                     FmtDec2(snr_db)
                 );
-                #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
+                #[cfg(not(feature = "debug-plaintext-cli"))]
                 {
                     let _ = v_ack;
                     let _ = writeln!(
@@ -16969,7 +16969,7 @@ impl<
             FrameHeader::decode(f, LORA_MAX_FRAME_LEN).map_or((0, 0), |h| (h.epoch, h.seq));
         let mut ph = [0u8; 16];
         encode_hex_8(&peer_id, &mut ph);
-        #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
+        #[cfg(feature = "debug-plaintext-cli")]
         {
             let peer_hex = core::str::from_utf8(&ph).unwrap_or("?");
             let _ = writeln!(
@@ -16984,7 +16984,7 @@ impl<
                 n
             );
         }
-        #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
+        #[cfg(not(feature = "debug-plaintext-cli"))]
         {
             let _ = (ok_to_bridge, n);
             let _ = writeln!(ConsoleWriter(&mut self.console), "[KESTREL DM_TX] queued=1");
