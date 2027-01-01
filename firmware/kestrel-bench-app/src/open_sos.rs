@@ -822,6 +822,8 @@ impl<const N: usize> OpenInboxRing<N> {
                     // the same incident counts as fresh (sender restart drawing new random counters)
                     // and resets `(slot.open_epoch, slot.open_seq)`, while same-epoch non-advancing
                     // repeats still return early without advancing `rx_ms`.
+                    let beacon_only_exempt =
+                        has_inc_order && kestrel_node::open_sos::is_beacon_only_seq(inc_seq);
                     let inc_or_slot_exempt = has_inc_order
                         && (kestrel_node::open_sos::is_order_exempt(inc_epoch, inc_seq)
                             || ((slot.open_epoch, slot.open_seq) != (0, 0)
@@ -831,9 +833,18 @@ impl<const N: usize> OpenInboxRing<N> {
                                 )));
                     let exempt_epoch_restart =
                         !slot.cancelled && inc_or_slot_exempt && inc_epoch != slot.open_epoch;
+                    // Double-fault v2 (`@duet` 1798772807522 & 1798773524431, `@duet-two`
+                    // 1798773501074): a double-fault reboot (`seq >= 0x8000_0000`, same key +
+                    // same fallback `incident_id`, same epoch, seq restarted at `BASE + 1`)
+                    // bypasses the early return both when lifting a prior cancel (`slot.cancelled`)
+                    // and when restarting at a strictly lower seq (`inc_seq < slot.open_seq`),
+                    // while an exact same-seq uncancelled repeat still returns early.
+                    let beacon_only_restart =
+                        beacon_only_exempt && (slot.cancelled || inc_seq < slot.open_seq);
                     let seq_advanced = !has_inc_order
                         || (slot.open_epoch, slot.open_seq) == (0, 0)
                         || exempt_epoch_restart
+                        || beacon_only_restart
                         || (inc_epoch, inc_seq) > (slot.open_epoch, slot.open_seq);
                     if !seq_advanced {
                         report.alarm_active = false;
@@ -854,7 +865,17 @@ impl<const N: usize> OpenInboxRing<N> {
                         slot.text_buf = text_buf;
                     }
                     slot.rx_ms = rx_ms;
-                    if !slot.cancelled {
+                    if beacon_only_exempt {
+                        // Fix (b): double-fault beacon-only DISTRESS (`seq >= 0x8000_0000`,
+                        // no DH key / no rescue session) is exempt from cancel suppression so a
+                        // new double-fault boot reusing the same key + fallback incident_id
+                        // always surfaces live and raises alarm.
+                        slot.cancelled = false;
+                        slot.alarm_active = slot.alarm_active || alarm_active;
+                        if !slot.has_x25519 && slot.rescue_state == RescueState::Left {
+                            slot.rescue_state = RescueState::Idle;
+                        }
+                    } else if !slot.cancelled {
                         slot.alarm_active = slot.alarm_active || alarm_active;
                     }
                     if let Some(xpk) = valid_x25519 {
