@@ -12231,7 +12231,10 @@ impl<
                             {
                                 self.rescue_attempt.first_dm_sent_ms = now;
                             }
-                            if !self.send_rescuer_first_dm(hdr.src_id, now) {
+                            let _ = self.send_rescuer_first_dm(hdr.src_id, now);
+                            if self.rescue_attempt.active
+                                && self.rescue_attempt.peer_id == hdr.src_id
+                            {
                                 self.rescue_attempt.next_msg1_ms = now.saturating_add(5_000);
                             }
                         } else {
@@ -18791,7 +18794,8 @@ impl<
         };
         if first_sent == 0 || now.saturating_sub(first_sent) >= RESCUER_FIRST_DM_FLOOR_MS {
             self.mark_rescuer_lost(peer_id, now, "NO ANSWER / OTHER SAR");
-        } else if !self.send_rescuer_first_dm(peer_id, now) {
+        } else {
+            let _ = self.send_rescuer_first_dm(peer_id, now);
             self.rescue_attempt.next_msg1_ms = now.saturating_add(5_000);
         }
     }
