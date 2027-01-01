@@ -11929,17 +11929,13 @@ impl<
                             hdr.src_id,
                         );
                     } else if is_rescue_initiator_ack && !self.is_tx_blocked_region_unset() {
-                        let _ = self.enqueue_tx_inner(
-                            af,
-                            now.saturating_add(80 + jitter),
-                            "SOS_ACK",
-                            TxClass::SosRescueDm,
-                            hdr.src_id,
-                            0,
-                            false,
-                            SOS_TARGET_NONE,
-                            RelayGrant::None,
-                        );
+                        // No active SOS rendezvous target (e.g., inbox entry left/expired or
+                        // BleOnly resolution): send as an ordinary home-preset `ACK_RECEIPT`
+                        // (`TxClass::Local`, `SOS_TARGET_NONE`) under normal home duty/dwell
+                        // rules rather than `TxClass::SosRescueDm + SOS_TARGET_NONE` (which
+                        // `poll_tx_queue` drops with `sos_slot_missing_preset`) and without
+                        // forcing a surprise off-home retune.
+                        self.enqueue_tx(af, now.saturating_add(80 + jitter), "ACK_RECEIPT");
                     }
                 } else if !self.is_tx_blocked_region_unset() {
                     // KA-07: Schedule ACK_RECEIPT inside the quiet post-RX gap (80..140 ms),
