@@ -3572,6 +3572,12 @@ struct PendingReliableDm {
     epoch: u16,
     seq: u32,
     attempts_sent: u8,
+    /// `true` when `frame[..frame_len]` holds unencrypted CBOR plaintext deferred until
+    /// heartbeat/cancel/expiry release (`R-07 Part 1 v3`: encrypts with a fresh `(epoch, seq)`
+    /// at release time so hours of intervening traffic never cause `RejectReplay`).
+    held_plaintext: bool,
+    /// Original `hop_start` saved for deferred plaintext encryption at release time.
+    held_hop_start: u8,
     retry_interval_ms: u64,
     next_retry_ms: u64,
     frame_len: usize,
@@ -3590,6 +3596,8 @@ impl PendingReliableDm {
             epoch: 0,
             seq: 0,
             attempts_sent: 0,
+            held_plaintext: false,
+            held_hop_start: 0,
             retry_interval_ms: 0,
             next_retry_ms: 0,
             frame_len: 0,
@@ -3679,6 +3687,9 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         let mut purged = 0usize;
         for slot in &mut self.slots {
             if slot.used && &slot.peer_id == peer_id && slot.session_kind == kind {
+                if slot.held_plaintext {
+                    slot.frame.zeroize();
+                }
                 *slot = PendingReliableDm::empty();
                 purged += 1;
             }
@@ -3692,6 +3703,9 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         let mut purged = 0usize;
         for slot in &mut self.slots {
             if slot.used && &slot.peer_id == peer_id {
+                if slot.held_plaintext {
+                    slot.frame.zeroize();
+                }
                 *slot = PendingReliableDm::empty();
                 purged += 1;
             }
@@ -3857,6 +3871,8 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 slot.via_ble = via_ble;
                 slot.is_recovery_reply = is_recovery_reply;
                 slot.hold_for_heartbeat = false;
+                slot.held_plaintext = false;
+                slot.held_hop_start = 0;
                 slot.session_kind = session_kind;
                 slot.peer_id = peer_id;
                 slot.epoch = epoch;
@@ -3913,6 +3929,8 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                 slot.via_ble = false;
                 slot.is_recovery_reply = false;
                 slot.hold_for_heartbeat = true;
+                slot.held_plaintext = false;
+                slot.held_hop_start = 0;
                 slot.session_kind = DmSessionKind::Private;
                 slot.peer_id = peer_id;
                 slot.epoch = epoch;
@@ -3928,6 +3946,106 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
             }
         }
         false
+    }
+
+    /// Enqueue an unencrypted private DM CBOR payload held for the recipient's next off-home SOS
+    /// heartbeat check-in (`R-07 Part 1 v3`): defers wire sequence allocation and Noise encryption
+    /// until release time so hours of intervening group/DM frames never cause `RejectReplay`.
+    pub fn track_held_plaintext_for_heartbeat(
+        &mut self,
+        peer_id: [u8; 8],
+        hop_start: u8,
+        payload_cbor: &[u8],
+        retry_interval_ms: u64,
+    ) -> bool {
+        if payload_cbor.is_empty()
+            || payload_cbor.len() > LORA_MAX_FRAME_LEN
+            || self.held_count_for(&peer_id) >= MAX_HELD_DMS_PER_PEER
+        {
+            return false;
+        }
+        let next_fifo = self
+            .slots
+            .iter()
+            .filter(|s| {
+                s.used
+                    && s.hold_for_heartbeat
+                    && s.held_plaintext
+                    && s.session_kind == DmSessionKind::Private
+                    && s.peer_id == peer_id
+            })
+            .map(|s| s.seq)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let target_idx = self.slots.iter().position(|s| !s.used);
+        if let Some(idx) = target_idx {
+            if let Some(slot) = self.slots.get_mut(idx) {
+                slot.used = true;
+                slot.via_ble = false;
+                slot.is_recovery_reply = false;
+                slot.hold_for_heartbeat = true;
+                slot.held_plaintext = true;
+                slot.held_hop_start = hop_start;
+                slot.session_kind = DmSessionKind::Private;
+                slot.peer_id = peer_id;
+                slot.epoch = 0;
+                slot.seq = next_fifo;
+                slot.attempts_sent = 0;
+                slot.retry_interval_ms = retry_interval_ms.max(500);
+                slot.next_retry_ms = u64::MAX;
+                slot.frame_len = payload_cbor.len();
+                if let Some(dst) = slot.frame.get_mut(..payload_cbor.len()) {
+                    dst.copy_from_slice(payload_cbor);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Pop the earliest due released plaintext DM (`!hold_for_heartbeat && held_plaintext`) so
+    /// `KestrelNode` can allocate a fresh `(epoch, seq)` and encrypt under the peer's current
+    /// `Private` session at transmit time (`R-07 Part 1 v3`), zeroizing the queue slot.
+    pub fn take_due_held_plaintext(
+        &mut self,
+        now_ms: u64,
+        out_payload: &mut [u8],
+    ) -> Option<([u8; 8], u8, usize)> {
+        let mut best_idx: Option<usize> = None;
+        let mut best_key: (u64, u32) = (u64::MAX, u32::MAX);
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.used
+                && !slot.hold_for_heartbeat
+                && slot.held_plaintext
+                && now_ms >= slot.next_retry_ms
+            {
+                let key = (slot.next_retry_ms, slot.seq);
+                if best_idx.is_none() || key < best_key {
+                    best_idx = Some(i);
+                    best_key = key;
+                }
+            }
+        }
+        let idx = best_idx?;
+        let slot = self.slots.get_mut(idx)?;
+        let len = slot.frame_len;
+        let (src, dst) = (slot.frame.get(..len)?, out_payload.get_mut(..len)?);
+        dst.copy_from_slice(src);
+        let peer_id = slot.peer_id;
+        let hop_start = slot.held_hop_start;
+        slot.frame.zeroize();
+        *slot = PendingReliableDm::empty();
+        Some((peer_id, hop_start, len))
+    }
+
+    /// Returns `true` when at least one heartbeat-held DM has been released and is awaiting its
+    /// initial transmit window (e.g. during a 0–2 s heartbeat release jitter before R4 listen).
+    #[must_use]
+    pub fn has_pending_released_held_dm(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.used && !s.hold_for_heartbeat && (s.held_plaintext || s.attempts_sent == 0))
     }
 
     /// Release at most ONE heartbeat-held DM for `peer_id` (oldest by `(epoch, seq)`) to send at
@@ -4033,6 +4151,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         let mut cleared = 0u8;
         for slot in &mut self.slots {
             if !slot.used
+                || slot.held_plaintext
                 || slot.session_kind != session_kind
                 || slot.peer_id != peer_id
                 || slot.epoch != acked_epoch
@@ -4114,6 +4233,7 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         for slot in &mut self.slots {
             if slot.used
                 && !slot.hold_for_heartbeat
+                && !slot.held_plaintext
                 && slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS
                 && now_ms >= slot.next_retry_ms
             {
@@ -4139,7 +4259,11 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         out: &mut [u8],
     ) -> Option<ReliableRetryTx> {
         for slot in &mut self.slots {
-            if !slot.used || slot.hold_for_heartbeat || now_ms < slot.next_retry_ms {
+            if !slot.used
+                || slot.hold_for_heartbeat
+                || slot.held_plaintext
+                || now_ms < slot.next_retry_ms
+            {
                 continue;
             }
             if slot.attempts_sent >= MAX_RELIABLE_DM_ATTEMPTS {
