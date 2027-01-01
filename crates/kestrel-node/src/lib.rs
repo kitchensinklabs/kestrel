@@ -2310,11 +2310,41 @@ impl<
 
     /// Poll for a due reliable DM retry (`RFC-0004 §2.3`), automatically clearing `NextHopTable`
     /// and setting `TRANSIT_FALLBACK_FLOOD` after 2 directed failures.
+    ///
+    /// Also drains any due heartbeat-released deferred plaintext DMs (`R-07 Part 1 v3`),
+    /// allocating a fresh `(epoch, seq)` and encrypting under the peer's current `Private`
+    /// session at transmit time so intervening traffic never causes `RejectReplay`.
     pub fn poll_reliable_dm_retry(
         &mut self,
         now_ms: u64,
         out: &mut [u8],
     ) -> Option<ReliableRetryTx> {
+        let mut pt_buf = [0u8; LORA_MAX_FRAME_LEN];
+        while let Some((peer_id, hop_start, plen)) = self
+            .reliable_dm
+            .take_due_held_plaintext(now_ms, &mut pt_buf)
+        {
+            let res = if let Some(pt_slice) = pt_buf.get(..plen) {
+                self.send_dm_directed(
+                    peer_id, pt_slice, hop_start, true, false, None, now_ms, false, out,
+                )
+            } else {
+                Err(NodeError::InvalidInput)
+            };
+            pt_buf.zeroize();
+            if let Ok(n) = res {
+                return Some(ReliableRetryTx {
+                    peer_id,
+                    frame_len: n,
+                    attempt: 1,
+                    is_fallback_flood: false,
+                    via_ble: false,
+                    is_recovery_reply: false,
+                    is_open_rescue: false,
+                    session_kind: DmSessionKind::Private,
+                });
+            }
+        }
         self.reliable_dm
             .poll_due_retry(now_ms, &mut self.next_hops, out)
     }
@@ -2377,6 +2407,13 @@ impl<
     /// expiry) so ordinary reliable DM delivery resumes immediately (`R-07 v2.2 §5.5` rule 4).
     pub fn release_all_held_dms_for_peer(&mut self, peer_id: &[u8; 8], now_ms: u64) -> usize {
         self.reliable_dm.release_all_held_for_peer(peer_id, now_ms)
+    }
+
+    /// Returns `true` when at least one heartbeat-held DM has been released and is awaiting its
+    /// initial transmit window on home.
+    #[must_use]
+    pub fn has_pending_released_held_dm(&self) -> bool {
+        self.reliable_dm.has_pending_released_held_dm()
     }
 
     /// Quietly cancel any pending reliable `SenderKeyReq` reply slot for `peer_id` when local
@@ -3692,21 +3729,25 @@ impl<
     }
 
     /// Encrypt and hold an ordinary `Private` LoRa DM (`want_ack = true`) for an off-home SOS
-    /// victim's next heartbeat check-in (`R-07 v2.2 §5.5`, `v2.3 §1–2`).
+    /// Hold an ordinary private `want_ack` DM in plaintext until the recipient's next off-home
+    /// SOS heartbeat check-in (`R-07 v2.2 §5.5`, `v2.3 §1–2`, `Part 1 v3`).
     ///
-    /// Enters `ReliableDmQueue` with `attempts_sent = 0` (zero bytes aired until released by a
-    /// verified heartbeat, stand-down, `DISTRESS_CANCEL`, or hold expiry). Fails closed with
-    /// `NodeError::TableFull` once `MAX_HELD_DMS_PER_PEER` (`2`) slots are already held for
-    /// `peer_id` (before advancing ratchet/seq) so one victim cannot starve other peers.
+    /// Defers wire sequence allocation and Noise encryption until release time (`poll_reliable_dm_retry`)
+    /// so hours of intervening traffic never advance the recipient's 64-frame replay window past
+    /// the held DM. Fails closed with `NodeError::TableFull` once `MAX_HELD_DMS_PER_PEER` (`2`)
+    /// slots are already held for `peer_id`.
     pub fn send_dm_held_for_heartbeat(
         &mut self,
         peer_id: [u8; 8],
         payload_cbor: &[u8],
         hop_start: u8,
         now_ms: u64,
-        out: &mut [u8],
+        _out: &mut [u8],
     ) -> Result<usize, NodeError> {
-        if now_ms == 0 {
+        // Reserve worst-case DM overhead (HEADER_LEN + 36-byte DH ratchet header + 16-byte AEAD tag)
+        // so deferred encryption at release time is guaranteed to fit within `LORA_MAX_FRAME_LEN`.
+        const MAX_HELD_DM_PLAINTEXT: usize = LORA_MAX_FRAME_LEN - HEADER_LEN - 36 - 16;
+        if now_ms == 0 || payload_cbor.is_empty() || payload_cbor.len() > MAX_HELD_DM_PLAINTEXT {
             return Err(NodeError::InvalidInput);
         }
         if !self.lora_tx_enabled {
@@ -3720,7 +3761,7 @@ impl<
                 self.security_counters.table_full_drops.saturating_add(1);
             return Err(NodeError::TableFull);
         }
-        // Verify an established Private session exists BEFORE allocating a wire seq.
+        // Verify an established Private session exists BEFORE enqueuing.
         if !self
             .sessions
             .iter()
@@ -3729,46 +3770,20 @@ impl<
         {
             return Err(NodeError::NotFound);
         }
-        let epoch = self.epoch;
-        let seq = self.alloc_seq()?;
-        let learned_nh = self.next_hops.lookup(peer_id, now_ms);
-        let st = self
-            .sessions
-            .iter_mut()
-            .flatten()
-            .find(|st| st.peer_id == peer_id && st.session_kind == DmSessionKind::Private)
-            .ok_or(NodeError::NotFound)?;
-        let n = st
-            .active
-            .encrypt_dm(epoch, seq, payload_cbor, hop_start, true, false, None, out)
-            .map_err(NodeError::Crypto)?;
-        st.exchanged_dm = true;
-        st.local_engaged = true;
-        st.last_activity_ms = now_ms;
-        st.user_dm_activity_ms = now_ms;
-        if let Some(nh) = learned_nh {
-            if let Some(nh_slice) = out.get_mut(2..4) {
-                nh_slice.copy_from_slice(&nh.to_le_bytes());
-            }
+        let est_wire = (HEADER_LEN + 4 + payload_cbor.len() + 16).min(LORA_MAX_FRAME_LEN);
+        let airtime_ms = u64::from(self.estimate_airtime_ms(est_wire));
+        let retry_ms = 2_200u64.saturating_add(airtime_ms.saturating_mul(2));
+        if !self.reliable_dm.track_held_plaintext_for_heartbeat(
+            peer_id,
+            hop_start,
+            payload_cbor,
+            retry_ms,
+        ) {
+            self.security_counters.table_full_drops =
+                self.security_counters.table_full_drops.saturating_add(1);
+            return Err(NodeError::TableFull);
         }
-        if let Some(frame) = out.get(..n) {
-            self.record_outbound(epoch, seq, frame);
-            let jitter =
-                (u64::from(seq).wrapping_mul(197) ^ u64::from(peer_id[7]).wrapping_mul(31)) % 600;
-            let airtime_ms = u64::from(self.estimate_airtime_ms(n));
-            let retry_ms = 2_200u64
-                .saturating_add(airtime_ms.saturating_mul(2))
-                .saturating_add(jitter);
-            if !self
-                .reliable_dm
-                .track_held_for_heartbeat(peer_id, epoch, seq, frame, retry_ms)
-            {
-                self.security_counters.table_full_drops =
-                    self.security_counters.table_full_drops.saturating_add(1);
-                return Err(NodeError::TableFull);
-            }
-        }
-        Ok(n)
+        Ok(payload_cbor.len())
     }
 
     #[allow(

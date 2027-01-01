@@ -234,6 +234,7 @@ impl SosGroupNotice {
     }
 
     /// Encode as a strict Deterministic CBOR map (`app_port = 8`).
+    #[inline(never)]
     pub fn encode_cbor(&self, out: &mut [u8]) -> Result<usize, CryptoError> {
         if self.incident_id == [0u8; 8]
             || self.expiry_secs == 0
@@ -251,45 +252,55 @@ impl SosGroupNotice {
         }
         let mut w = CborWriter::new(out);
         let pairs = if self.position.is_some() { 10 } else { 8 };
-        w.write_map_header(pairs)
-            .map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(0).map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(APP_PORT_SOS_GROUP_NOTICE)
-            .map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(1).map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(u64::from(self.kind as u8))
-            .map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(2).map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_bstr(&self.incident_id)
-            .map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(3).map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_bstr(&self.open_pub)
-            .map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(4).map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(u64::from(self.seq))
-            .map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(5).map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(u64::from(self.secs_since_activation))
-            .map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(6).map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(u64::from(self.expiry_secs))
-            .map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(7).map_err(|_| CryptoError::FrameTooLarge)?;
-        w.write_uint(u64::from(self.off_home))
-            .map_err(|_| CryptoError::FrameTooLarge)?;
-        if let Some((lat_e7, lon_e7)) = self.position {
-            w.write_uint(8).map_err(|_| CryptoError::FrameTooLarge)?;
-            w.write_int(i64::from(lat_e7))
-                .map_err(|_| CryptoError::FrameTooLarge)?;
-            w.write_uint(9).map_err(|_| CryptoError::FrameTooLarge)?;
-            w.write_int(i64::from(lon_e7))
-                .map_err(|_| CryptoError::FrameTooLarge)?;
-        }
-        Ok(w.len())
+        let res = (|| -> Result<usize, crate::cbor::CborError> {
+            w.write_map_header(pairs)?;
+            for (k, v) in [
+                (0u64, APP_PORT_SOS_GROUP_NOTICE),
+                (1, u64::from(self.kind as u8)),
+            ] {
+                w.write_uint(k)?;
+                w.write_uint(v)?;
+            }
+            w.write_uint(2)?;
+            w.write_bstr(&self.incident_id)?;
+            w.write_uint(3)?;
+            w.write_bstr(&self.open_pub)?;
+            for (k, v) in [
+                (4u64, u64::from(self.seq)),
+                (5, u64::from(self.secs_since_activation)),
+                (6, u64::from(self.expiry_secs)),
+                (7, u64::from(self.off_home)),
+            ] {
+                w.write_uint(k)?;
+                w.write_uint(v)?;
+            }
+            if let Some((lat_e7, lon_e7)) = self.position {
+                for (k, v) in [(8u64, i64::from(lat_e7)), (9, i64::from(lon_e7))] {
+                    w.write_uint(k)?;
+                    w.write_int(v)?;
+                }
+            }
+            Ok(w.len())
+        })();
+        res.map_err(|_| CryptoError::FrameTooLarge)
     }
 
     /// Strictly decode and validate a Deterministic CBOR `SosGroupNotice` (`app_port = 8`).
+    #[inline(never)]
     pub fn decode_cbor(cbor: &[u8]) -> Result<Self, CryptoError> {
+        let read_u64 = |r: &mut CborReader<'_>, exp_k: u64| -> Result<u64, CryptoError> {
+            if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != exp_k {
+                return Err(CryptoError::InvalidMetadata);
+            }
+            r.read_uint().map_err(|_| CryptoError::InvalidMetadata)
+        };
+        let read_coord = |r: &mut CborReader<'_>, exp_k: u64| -> Result<i32, CryptoError> {
+            if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != exp_k {
+                return Err(CryptoError::InvalidMetadata);
+            }
+            i32::try_from(r.read_int().map_err(|_| CryptoError::InvalidMetadata)?)
+                .map_err(|_| CryptoError::InvalidMetadata)
+        };
         validate_deterministic_cbor(cbor).map_err(|_| CryptoError::InvalidMetadata)?;
         let has_pos = match cbor.first().copied() {
             Some(0xA8) => false,
@@ -299,27 +310,17 @@ impl SosGroupNotice {
         let rest = cbor.get(1..).ok_or(CryptoError::InvalidMetadata)?;
         let mut r = CborReader::new(rest);
 
-        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 0
-            || r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != APP_PORT_SOS_GROUP_NOTICE
-        {
+        if read_u64(&mut r, 0)? != APP_PORT_SOS_GROUP_NOTICE {
             return Err(CryptoError::InvalidMetadata);
         }
-        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 1 {
-            return Err(CryptoError::InvalidMetadata);
-        }
-        let kind =
-            SosGroupNoticeKind::from_u64(r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?)
-                .ok_or(CryptoError::InvalidMetadata)?;
+        let kind = SosGroupNoticeKind::from_u64(read_u64(&mut r, 1)?)
+            .ok_or(CryptoError::InvalidMetadata)?;
 
         if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 2 {
             return Err(CryptoError::InvalidMetadata);
         }
         let inc_s = r.read_bytes().map_err(|_| CryptoError::InvalidMetadata)?;
-        if inc_s.len() != 8 {
-            return Err(CryptoError::InvalidMetadata);
-        }
-        let mut incident_id = [0u8; 8];
-        incident_id.copy_from_slice(inc_s);
+        let incident_id: [u8; 8] = inc_s.try_into().map_err(|_| CryptoError::InvalidMetadata)?;
         if incident_id == [0u8; 8] {
             return Err(CryptoError::InvalidMetadata);
         }
@@ -328,55 +329,25 @@ impl SosGroupNotice {
             return Err(CryptoError::InvalidMetadata);
         }
         let pub_s = r.read_bytes().map_err(|_| CryptoError::InvalidMetadata)?;
-        if pub_s.len() != 32 {
-            return Err(CryptoError::InvalidMetadata);
-        }
-        let mut open_pub = [0u8; 32];
-        open_pub.copy_from_slice(pub_s);
+        let open_pub: [u8; 32] = pub_s.try_into().map_err(|_| CryptoError::InvalidMetadata)?;
         let _ = derive_open_src_id(&open_pub)?;
 
-        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 4 {
-            return Err(CryptoError::InvalidMetadata);
-        }
-        let seq = u16::try_from(r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?)
-            .map_err(|_| CryptoError::InvalidMetadata)?;
-
-        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 5 {
-            return Err(CryptoError::InvalidMetadata);
-        }
+        let seq = u16::try_from(read_u64(&mut r, 4)?).map_err(|_| CryptoError::InvalidMetadata)?;
         let secs_since_activation =
-            u32::try_from(r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?)
-                .map_err(|_| CryptoError::InvalidMetadata)?;
-
-        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 6 {
-            return Err(CryptoError::InvalidMetadata);
-        }
-        let expiry_secs = u32::try_from(r.read_uint().map_err(|_| CryptoError::InvalidMetadata)?)
-            .map_err(|_| CryptoError::InvalidMetadata)?;
+            u32::try_from(read_u64(&mut r, 5)?).map_err(|_| CryptoError::InvalidMetadata)?;
+        let expiry_secs =
+            u32::try_from(read_u64(&mut r, 6)?).map_err(|_| CryptoError::InvalidMetadata)?;
         if expiry_secs == 0 || expiry_secs > MAX_SOS_GROUP_NOTICE_EXPIRY_SECS {
             return Err(CryptoError::InvalidMetadata);
         }
-
-        if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 7 {
-            return Err(CryptoError::InvalidMetadata);
-        }
-        let off_home = match r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? {
+        let off_home = match read_u64(&mut r, 7)? {
             0 => false,
             1 => true,
             _ => return Err(CryptoError::InvalidMetadata),
         };
-
         let position = if has_pos {
-            if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 8 {
-                return Err(CryptoError::InvalidMetadata);
-            }
-            let lat_e7 = i32::try_from(r.read_int().map_err(|_| CryptoError::InvalidMetadata)?)
-                .map_err(|_| CryptoError::InvalidMetadata)?;
-            if r.read_uint().map_err(|_| CryptoError::InvalidMetadata)? != 9 {
-                return Err(CryptoError::InvalidMetadata);
-            }
-            let lon_e7 = i32::try_from(r.read_int().map_err(|_| CryptoError::InvalidMetadata)?)
-                .map_err(|_| CryptoError::InvalidMetadata)?;
+            let lat_e7 = read_coord(&mut r, 8)?;
+            let lon_e7 = read_coord(&mut r, 9)?;
             if !(-900_000_000..=900_000_000).contains(&lat_e7)
                 || !(-1_800_000_000..=1_800_000_000).contains(&lon_e7)
             {
@@ -386,7 +357,6 @@ impl SosGroupNotice {
         } else {
             None
         };
-
         r.finish().map_err(|_| CryptoError::InvalidMetadata)?;
         Ok(Self {
             kind,

@@ -2308,7 +2308,7 @@ const SOS_GROUP_HB_LISTEN_MS: u32 = 10_000;
 const SOS_GROUP_RESCUE_YIELD_MS: u32 = 60_000;
 const SOS_GROUP_R4_LISTEN_MS: u32 = 302_000;
 const SOS_GROUP_R4_MAX_LISTENS_PER_HOUR: u8 = 3;
-const SOS_GROUP_MAX_HOLD_ENTRIES: usize = 2;
+const SOS_GROUP_MAX_HOLD_ENTRIES: usize = 4;
 const SOS_GROUP_R4_NONE: u8 = 0xFF;
 
 const HOLD_FLAG_ACTIVE: u8 = 1 << 0;
@@ -2379,7 +2379,7 @@ impl SosGroupHoldEntry {
     }
 }
 
-/// Compact 96-byte combined victim + member state for R-07 Part 1 (`v2.1–v2.3` + DE-08 Option B).
+/// Compact 160-byte combined victim + member state for R-07 Part 1 (`v2.1–v2.3` + DE-08 Option B).
 #[derive(Clone, Copy)]
 struct SosGroupState {
     active_incident_id: [u8; 8],
@@ -2393,9 +2393,9 @@ struct SosGroupState {
     /// Packed victim controls: bits 0..2 `tries_left`, bits 2..4 `stand_down_left`,
     /// bits 4..6 `group_mask`, bit 6 `off_home`, bit 7 `has_rescue_rx`.
     packed_ctrl: u8,
-    /// Active R4 targeted-listen hold-entry index (`0..2`), or `0xFF` when inactive.
+    /// Active R4 targeted-listen hold-entry index (`0..4`), or `0xFF` when inactive.
     r4_entry_idx: u8,
-    /// Pending R4 listen trigger index (`0..2`) awaiting pass-on drain, or `0xFF`.
+    /// Pending R4 listen trigger index (`0..4`) awaiting pass-on/DM drain, or `0xFF`.
     r4_pending_idx: u8,
     /// Monotonic count of first-notice group SOS alarms raised (`R-07 v2.1 §6`).
     alarm_count: u8,
@@ -2490,6 +2490,24 @@ impl SosGroupState {
         } else {
             SOS_GROUP_HB_STEADY_MS
         }
+    }
+
+    fn find_hold_slot(&self, src_id: &[u8; 8]) -> usize {
+        for (i, e) in self.holds.iter().enumerate() {
+            if e.is_active() && &e.sender_id == src_id {
+                return i;
+            }
+        }
+        let mut tomb: Option<usize> = None;
+        for (i, e) in self.holds.iter().enumerate() {
+            if !e.is_active() && !e.is_tombstone() {
+                return i;
+            }
+            if tomb.is_none() && e.is_tombstone() {
+                tomb = Some(i);
+            }
+        }
+        tomb.unwrap_or(0)
     }
 
     fn has_active_off_home_hold_for(&self, peer_id: &[u8; 8], now: u64) -> bool {
@@ -11642,10 +11660,9 @@ impl<
                 } else if let Ok(sos_notice) = SosGroupNotice::decode_cbor(pt) {
                     if individually_signed {
                         self.handle_sos_group_notice_rx(
-                            group_idx,
                             src_id,
                             src_str,
-                            sos_notice,
+                            &sos_notice,
                             frame,
                             hdr.hop_limit,
                             report.relay_len > 0,
@@ -14839,6 +14856,73 @@ impl<
     }
 
     #[cfg(feature = "debug-plaintext-cli")]
+    fn parse_bool_str(s: &str) -> Option<bool> {
+        match s {
+            "on" | "1" | "true" => Some(true),
+            "off" | "0" | "false" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn set_and_persist_role(&mut self, r: NodeRole) -> bool {
+        if self.open_sos.is_leaf_forced() {
+            self.pre_sos_role = Some(r);
+        } else {
+            self.node.set_role(r);
+        }
+        self.role_configured = true;
+        if self.storage_ok {
+            let code = match r {
+                NodeRole::Leaf => 0u8,
+                NodeRole::Client => 1u8,
+                NodeRole::RouterBackbone => 2u8,
+                NodeRole::RouterFill => 3u8,
+            };
+            self.storage.write(ROLE_STORAGE_KEY, &[code]).is_ok()
+        } else {
+            false
+        }
+    }
+
+    #[cfg(feature = "debug-plaintext-cli")]
+    #[inline(never)]
+    fn console_err(&mut self, msg: &str) {
+        self.console.write_str("[KESTREL ERR] ");
+        self.console.write_str(msg);
+        self.console.write_str("\n");
+    }
+
+    #[cfg(feature = "debug-plaintext-cli")]
+    #[inline(never)]
+    fn console_err_rx_only(&mut self) {
+        self.console_err("region_unset_rx_only (run 'region <id>')");
+    }
+
+    #[cfg(feature = "debug-plaintext-cli")]
+    #[inline(never)]
+    fn console_err_dbg(&mut self, label: &str, err: &dyn core::fmt::Debug) {
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL ERR] {}={:?}",
+            label,
+            err
+        );
+    }
+
+    #[cfg(feature = "debug-plaintext-cli")]
+    #[inline(never)]
+    fn parse_role_str(s: &str) -> Option<NodeRole> {
+        match s {
+            "client" => Some(NodeRole::Client),
+            "backbone" => Some(NodeRole::RouterBackbone),
+            "fill" => Some(NodeRole::RouterFill),
+            "leaf" => Some(NodeRole::Leaf),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "debug-plaintext-cli")]
+    #[inline(never)]
     fn handle_debug_plaintext_command(&mut self, line: &str, now: u64) {
         let (cmd, rest) = split_first_word(line);
         match cmd {
@@ -14886,9 +14970,8 @@ impl<
             }
             "beacon" => {
                 if self.is_tx_blocked_region_unset() && self.piconet.verified_count() == 0 {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] region_unset_rx_only (run 'region <us915|eu868|eu868_1|au915|bench>')"
+                    self.console_err(
+                        "region_unset_rx_only (run 'region <us915|eu868|eu868_1|au915|bench>')",
                     );
                     return;
                 }
@@ -14932,39 +15015,12 @@ impl<
                         }
                     }
                 } else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: region <us915|eu868|eu868_1|au915|bench>"
-                    );
+                    self.console_err("usage: region <us915|eu868|eu868_1|au915|bench>");
                 }
             }
             "role" => {
-                let new_role = match rest {
-                    "client" => Some(NodeRole::Client),
-                    "backbone" => Some(NodeRole::RouterBackbone),
-                    "fill" => Some(NodeRole::RouterFill),
-                    "leaf" => Some(NodeRole::Leaf),
-                    _ => None,
-                };
-                if let Some(r) = new_role {
-                    if self.open_sos.is_leaf_forced() {
-                        // RFC-0004 §3.2: keep active DISTRESS originator forced to Leaf until cancel.
-                        self.pre_sos_role = Some(r);
-                    } else {
-                        self.node.set_role(r);
-                    }
-                    self.role_configured = true;
-                    let persisted = if self.storage_ok {
-                        let code = match r {
-                            NodeRole::Leaf => 0u8,
-                            NodeRole::Client => 1u8,
-                            NodeRole::RouterBackbone => 2u8,
-                            NodeRole::RouterFill => 3u8,
-                        };
-                        self.storage.write(ROLE_STORAGE_KEY, &[code]).is_ok()
-                    } else {
-                        false
-                    };
+                if let Some(r) = Self::parse_role_str(rest) {
+                    let persisted = self.set_and_persist_role(r);
                     self.display_dirty = true;
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
@@ -14973,18 +15029,13 @@ impl<
                         persisted
                     );
                 } else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: role <client|backbone|leaf>"
-                    );
+                    self.console_err("usage: role <client|backbone|leaf>");
                 }
             }
             #[cfg(not(feature = "slim-bench-cli"))]
             "relayed" => {
-                if rest == "on" {
-                    self.require_relayed = true;
-                } else if rest == "off" {
-                    self.require_relayed = false;
+                if let Some(en) = Self::parse_bool_str(rest) {
+                    self.require_relayed = en;
                 }
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
@@ -15063,47 +15114,29 @@ impl<
             "dm_init" => {
                 let Some(peer_id) = parse_hex_8(rest) else {
                     if self.is_tx_blocked_region_unset() {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
-                        );
+                        self.console_err_rx_only();
                     } else {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] invalid_peer_hex"
-                        );
+                        self.console_err("invalid_peer_hex");
                     }
                     return;
                 };
                 if self.is_tx_blocked_region_unset()
                     && self.ble_target_slot_for(&peer_id, now).is_none()
                 {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
-                    );
+                    self.console_err_rx_only();
                     return;
                 }
                 if !self.initiate_dm_to(peer_id, now) {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] peer_not_in_keystore (send beacon first)"
-                    );
+                    self.console_err("peer_not_in_keystore (send beacon first)");
                 }
             }
             "dm" => {
                 let (peer_hex, msg) = split_first_word(rest);
                 let Some(peer_id) = parse_hex_8(peer_hex) else {
                     if self.is_tx_blocked_region_unset() {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
-                        );
+                        self.console_err_rx_only();
                     } else {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] usage: dm <peer16hex> <text>"
-                        );
+                        self.console_err("usage: dm <peer16hex> <text>");
                     }
                     return;
                 };
@@ -15111,41 +15144,26 @@ impl<
                     && self.ble_target_slot_for(&peer_id, now).is_none()
                     && self.active_unset_sos_rescue_peer(&peer_id, now).is_none()
                 {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
-                    );
+                    self.console_err_rx_only();
                     return;
                 }
-                if !self.send_dm_to(peer_id, msg, now) {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] send_dm failed (establish Noise_IK via dm_init first)"
-                    );
+                if !self.send_dm_to_opts(peer_id, msg, false, now) {
+                    self.console_err("send_dm failed (establish Noise_IK via dm_init first)");
                 }
             }
             "skd" => {
                 let Some(peer_id) = parse_hex_8(rest) else {
                     if self.is_tx_blocked_region_unset() {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
-                        );
+                        self.console_err_rx_only();
                     } else {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] usage: skd <peer16hex>"
-                        );
+                        self.console_err("usage: skd <peer16hex>");
                     }
                     return;
                 };
                 let ble_slot = self.ble_target_slot_for(&peer_id, now);
                 let via_ble = self.ble_only || ble_slot.is_some();
                 if !via_ble && self.is_tx_blocked_region_unset() {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
-                    );
+                    self.console_err_rx_only();
                     return;
                 }
                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
@@ -15173,11 +15191,7 @@ impl<
                         }
                     }
                     Err(e) => {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] skd={:?}",
-                            e
-                        );
+                        self.console_err_dbg("skd", &e);
                     }
                 }
             }
@@ -15223,10 +15237,7 @@ impl<
             #[cfg(not(feature = "slim-bench-cli"))]
             "link_probe" => {
                 if self.is_tx_blocked_region_unset() {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
-                    );
+                    self.console_err_rx_only();
                     return;
                 }
                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
@@ -15237,50 +15248,31 @@ impl<
                 }
             }
             #[cfg(not(feature = "slim-bench-cli"))]
-            "save_replay" => {
-                let ok = if self.storage_ok {
-                    self.node.save_replay_table(&mut self.storage).is_ok()
-                } else {
-                    false
+            "save_replay" | "save_peers" | "save_groups" => {
+                let (tag, ok) = match cmd {
+                    "save_replay" => (
+                        "REPLAY",
+                        self.storage_ok && self.node.save_replay_table(&mut self.storage).is_ok(),
+                    ),
+                    "save_peers" => (
+                        "PEERS",
+                        self.storage_ok && self.node.save_keystore(&mut self.storage).is_ok(),
+                    ),
+                    _ => (
+                        "GROUPS",
+                        self.storage_ok && self.node.save_groups(&mut self.storage).is_ok(),
+                    ),
                 };
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
-                    "[KESTREL REPLAY_SAVE] persisted={}",
-                    ok
-                );
-            }
-            #[cfg(not(feature = "slim-bench-cli"))]
-            "save_peers" => {
-                let ok = if self.storage_ok {
-                    self.node.save_keystore(&mut self.storage).is_ok()
-                } else {
-                    false
-                };
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL PEERS_SAVE] persisted={}",
-                    ok
-                );
-            }
-            #[cfg(not(feature = "slim-bench-cli"))]
-            "save_groups" => {
-                let ok = if self.storage_ok {
-                    self.node.save_groups(&mut self.storage).is_ok()
-                } else {
-                    false
-                };
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL GROUPS_SAVE] persisted={}",
+                    "[KESTREL {}_SAVE] persisted={}",
+                    tag,
                     ok
                 );
             }
             "pin" => {
                 let Some(pid) = parse_hex_8(rest) else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: pin <peer16hex>"
-                    );
+                    self.console_err("usage: pin <peer16hex>");
                     return;
                 };
                 match self.node.keystore_mut().promote_to_pinned(pid) {
@@ -15308,28 +15300,18 @@ impl<
                         );
                     }
                     Err(e) => {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] pin={:?}",
-                            e
-                        );
+                        self.console_err_dbg("pin", &e);
                     }
                 }
             }
             #[cfg(not(feature = "slim-bench-cli"))]
             "admin_allow" => {
                 let Some(pid) = parse_hex_8(rest) else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: admin_allow <peer16hex>"
-                    );
+                    self.console_err("usage: admin_allow <peer16hex>");
                     return;
                 };
                 let Some(peer) = self.node.keystore().get(&pid).copied() else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] admin_allow peer_not_in_keystore"
-                    );
+                    self.console_err("admin_allow peer_not_in_keystore");
                     return;
                 };
                 let _ = self.node.keystore_mut().promote_to_pinned(pid);
@@ -15352,44 +15334,32 @@ impl<
                 );
             }
             #[cfg(not(feature = "slim-bench-cli"))]
-            "admin_status" => {
+            "admin_status" | "admin_chal" | "admin_rekey" => {
                 if let Some(pid) = parse_hex_8(rest) {
-                    self.send_admin_dm_cmd(pid, AdminCommand::GetStatus, now);
-                }
-            }
-            #[cfg(not(feature = "slim-bench-cli"))]
-            "admin_chal" => {
-                if let Some(pid) = parse_hex_8(rest) {
-                    self.send_admin_dm_cmd(pid, AdminCommand::RequestChallenge, now);
+                    let acmd = match cmd {
+                        "admin_status" => AdminCommand::GetStatus,
+                        "admin_chal" => AdminCommand::RequestChallenge,
+                        _ => {
+                            let challenge = match self.last_admin_challenge {
+                                Some((p, c)) if p == pid => c,
+                                _ => [0u8; 16],
+                            };
+                            AdminCommand::RotateKeys { challenge }
+                        }
+                    };
+                    self.send_admin_dm_cmd(pid, acmd, now);
                 }
             }
             #[cfg(not(feature = "slim-bench-cli"))]
             "admin_role" => {
                 let (peer_hex, r_str) = split_first_word(rest);
-                let role = match r_str {
-                    "leaf" => Some(NodeRole::Leaf),
-                    "client" => Some(NodeRole::Client),
-                    "backbone" => Some(NodeRole::RouterBackbone),
-                    "fill" => Some(NodeRole::RouterFill),
-                    _ => None,
-                };
-                if let (Some(pid), Some(r)) = (parse_hex_8(peer_hex), role) {
+                if let (Some(pid), Some(r)) = (parse_hex_8(peer_hex), Self::parse_role_str(r_str)) {
                     self.send_admin_dm_cmd(pid, AdminCommand::SetRole(r), now);
                 }
             }
             #[cfg(not(feature = "slim-bench-cli"))]
-            "admin_rekey" => {
-                if let Some(pid) = parse_hex_8(rest) {
-                    let challenge = match self.last_admin_challenge {
-                        Some((p, c)) if p == pid => c,
-                        _ => [0u8; 16],
-                    };
-                    self.send_admin_dm_cmd(pid, AdminCommand::RotateKeys { challenge }, now);
-                }
-            }
-            #[cfg(not(feature = "slim-bench-cli"))]
             "bridge" => {
-                let en = rest == "on" || rest == "1" || rest == "true";
+                let en = Self::parse_bool_str(rest) == Some(true);
                 self.bridge_enabled = en;
                 self.node.set_bridge_uplink_enabled(en);
                 let _ = writeln!(
@@ -15398,35 +15368,48 @@ impl<
                     self.bridge_enabled
                 );
             }
-            #[cfg(not(feature = "slim-bench-cli"))]
-            "group_bridge" => {
-                if self.is_tx_blocked_region_unset() {
+            "group" | "group_bridge" => {
+                let bridge = cmd == "group_bridge";
+                if cfg!(feature = "slim-bench-cli") && bridge {
                     let _ = writeln!(
                         ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
+                        "[KESTREL ERR] unknown_cmd='{}' (type 'help')",
+                        cmd
                     );
+                    return;
+                }
+                let rx_only_ble = self.is_tx_blocked_region_unset();
+                if rx_only_ble && (bridge || self.piconet.verified_count() == 0) {
+                    self.console_err_rx_only();
                     return;
                 }
                 let mut cbor = [0u8; 128];
                 let Ok(cbor_len) = encode_text_cbor(1, rest, &mut cbor) else {
                     return;
                 };
+                let payload = cbor.get(..cbor_len).unwrap_or(&[]);
                 let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                match self.node.send_group_via(
-                    0,
-                    cbor.get(..cbor_len).unwrap_or(&[]),
-                    3,
-                    true, // immutable ok_to_bridge = true consent!
-                    self.ble_only,
-                    &mut frame,
-                ) {
+                let via_ble = self.ble_only || (!bridge && rx_only_ble);
+                let send_res = self
+                    .node
+                    .send_group_via(0, payload, 3, bridge, via_ble, &mut frame);
+                match send_res {
                     Ok(n) => {
                         if let Some(f) = frame.get(..n) {
-                            self.enqueue_tx(f, now, "GROUP_BRIDGE");
-                            if self.bridge_enabled {
-                                self.maybe_emit_bridge_uplink(f);
+                            if bridge {
+                                self.enqueue_tx(f, now, "GROUP_BRIDGE");
+                                if self.bridge_enabled {
+                                    self.maybe_emit_bridge_uplink(f);
+                                }
+                                self.set_headline("GROUP TX (BRIDGE)");
+                            } else {
+                                if via_ble {
+                                    let _ = self.enqueue_ble_tx(f, "GROUP_DATA");
+                                } else {
+                                    self.enqueue_tx(f, now, "GROUP_DATA");
+                                }
+                                self.set_headline("GROUP TX");
                             }
-                            self.set_headline("GROUP TX (BRIDGE)");
                             self.set_last_msg(rest);
                             self.push_chat(*b"TX  ", *b"SELF", rest);
                         }
@@ -15434,7 +15417,8 @@ impl<
                     Err(e) => {
                         let _ = writeln!(
                             ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] send_group_bridge={:?}",
+                            "[KESTREL ERR] send_{}={:?}",
+                            cmd,
                             e
                         );
                     }
@@ -15491,52 +15475,6 @@ impl<
                 self.display
                     .dump_diagnostics(true, &mut |s| console.write_str(s));
             }
-            "group" => {
-                let rx_only_ble = self.is_tx_blocked_region_unset();
-                if rx_only_ble && self.piconet.verified_count() == 0 {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
-                    );
-                    return;
-                }
-                let mut cbor = [0u8; 128];
-                let Ok(cbor_len) = encode_text_cbor(1, rest, &mut cbor) else {
-                    return;
-                };
-                let payload = cbor.get(..cbor_len).unwrap_or(&[]);
-                let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-                let send_res = if self.ble_only || rx_only_ble {
-                    self.node
-                        .send_group_via(0, payload, 3, false, true, &mut frame)
-                        .map(|n| (n, false))
-                } else {
-                    self.node
-                        .send_group(0, payload, 3, false, &mut frame)
-                        .map(|n| (n, true))
-                };
-                match send_res {
-                    Ok((n, send_lora)) => {
-                        if let Some(f) = frame.get(..n) {
-                            if send_lora {
-                                self.enqueue_tx(f, now, "GROUP_DATA");
-                            } else {
-                                let _ = self.enqueue_ble_tx(f, "GROUP_DATA");
-                            }
-                            self.set_headline("GROUP TX");
-                            self.set_last_msg(rest);
-                            self.push_chat(*b"TX  ", *b"SELF", rest);
-                        }
-                    }
-                    Err(e) => {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] send_group={:?}",
-                            e
-                        );
-                    }
-                }
-            }
             "ble_status" => {
                 self.cmd_ble_status();
             }
@@ -15573,18 +15511,12 @@ impl<
                     );
                 } else if sub == "on" || sub == "1" || sub == "true" {
                     if !self.set_ble_lora_bridge(true) {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] ble_bridge enable_failed"
-                        );
+                        self.console_err("ble_bridge enable_failed");
                     }
                 } else if sub == "off" || sub == "0" || sub == "false" {
                     let _ = self.set_ble_lora_bridge(false);
                 } else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: ble_bridge <on|off|status>"
-                    );
+                    self.console_err("usage: ble_bridge <on|off|status>");
                 }
             }
             "ble_uplink" => {
@@ -15613,35 +15545,23 @@ impl<
                     } else if let Some(id) = parse_hex_8(rest_arg) {
                         Some(id)
                     } else {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] usage: ble_uplink on <peer16hex>"
-                        );
+                        self.console_err("usage: ble_uplink on <peer16hex>");
                         return;
                     };
                     if !self.set_ble_uplink_target(true, target_opt) {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] ble_uplink requires a non-zero 16-hex NodeId target"
-                        );
+                        self.console_err("ble_uplink requires a non-zero 16-hex NodeId target");
                     }
                 } else if let Some(id) = parse_hex_8(sub) {
                     if !self.set_ble_uplink_target(true, Some(id)) {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] ble_uplink requires a non-zero 16-hex NodeId target"
-                        );
+                        self.console_err("ble_uplink requires a non-zero 16-hex NodeId target");
                     }
                 } else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: ble_uplink <on <peer16hex>|off|status>"
-                    );
+                    self.console_err("usage: ble_uplink <on <peer16hex>|off|status>");
                 }
             }
             #[cfg(not(feature = "slim-bench-cli"))]
             "gw_bridge" => {
-                let en = rest == "on" || rest == "1" || rest == "true";
+                let en = Self::parse_bool_str(rest) == Some(true);
                 self.piconet.policy_mut().set_master_enabled(en);
                 let saved = if self.storage_ok {
                     self.piconet.save_policy(&mut self.storage).is_ok()
@@ -15663,25 +15583,16 @@ impl<
             "kb" => {
                 let (sub, arg) = split_first_word(rest);
                 match sub {
-                    "open" | "on" | "abc" => {
+                    "open" | "on" | "abc" | "shift" | "caps" | "123" | "num" | "sym" => {
+                        let layer = match sub {
+                            "shift" => 1,
+                            "caps" => 2,
+                            "123" | "num" => 3,
+                            "sym" => 4,
+                            _ => 0,
+                        };
                         self.ui_page = 1;
-                        self.set_kb_ui(true, 0, None);
-                    }
-                    "shift" => {
-                        self.ui_page = 1;
-                        self.set_kb_ui(true, 1, None);
-                    }
-                    "caps" => {
-                        self.ui_page = 1;
-                        self.set_kb_ui(true, 2, None);
-                    }
-                    "123" | "num" => {
-                        self.ui_page = 1;
-                        self.set_kb_ui(true, 3, None);
-                    }
-                    "sym" => {
-                        self.ui_page = 1;
-                        self.set_kb_ui(true, 4, None);
+                        self.set_kb_ui(true, layer, None);
                     }
                     "close" | "off" => {
                         self.set_kb_ui(false, 1, None);
@@ -15728,10 +15639,7 @@ impl<
                     );
                 }
                 _ => {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: off_branding <on|off>"
-                    );
+                    self.console_err("usage: off_branding <on|off>");
                 }
             },
             "theme" => {
@@ -15740,10 +15648,7 @@ impl<
                     "light" => self.set_ui_theme(UiTheme::Light),
                     "toggle" | "" => self.toggle_ui_theme(),
                     _ => {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] usage: theme <dark|light|toggle>"
-                        );
+                        self.console_err("usage: theme <dark|light|toggle>");
                         return;
                     }
                 }
@@ -15762,10 +15667,7 @@ impl<
                     "ble" => self.set_chat_filter(ChatFilter::Ble),
                     "" | "next" => self.cycle_chat_filter(),
                     _ => {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] usage: filter <all|ks|ext|ble|next>"
-                        );
+                        self.console_err("usage: filter <all|ks|ext|ble|next>");
                         return;
                     }
                 }
@@ -15781,10 +15683,7 @@ impl<
                 let (lon_s, utc_s) = split_first_word(r1);
                 let (Some(lat), Some(lon)) = (parse_decimal_f64(lat_s), parse_decimal_f64(lon_s))
                 else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: loc <lat> <lon> [utc_unix_secs]"
-                    );
+                    self.console_err("usage: loc <lat> <lon> [utc_unix_secs]");
                     return;
                 };
                 let utc_opt = if utc_s.is_empty() {
@@ -15811,10 +15710,7 @@ impl<
             #[cfg(not(feature = "slim-bench-cli"))]
             "time" => {
                 let Ok(utc) = rest.parse::<i64>() else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: time <utc_unix_secs>"
-                    );
+                    self.console_err("usage: time <utc_unix_secs>");
                     return;
                 };
                 let tz = self.geotz.set_utc_clock(utc, now);
@@ -15837,10 +15733,7 @@ impl<
                 } else if let Ok(mins) = rest.parse::<i16>() {
                     self.geotz.set_manual_offset(mins);
                 } else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: tz <auto|offset_minutes>"
-                    );
+                    self.console_err("usage: tz <auto|offset_minutes>");
                     return;
                 }
                 let saved = self.save_ui_prefs();
@@ -15912,10 +15805,7 @@ impl<
             #[cfg(not(feature = "slim-bench-cli"))]
             "gw_rule_del" => {
                 let Ok(rid) = rest.parse::<u8>() else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: gw_rule_del <rule_id:0..7>"
-                    );
+                    self.console_err("usage: gw_rule_del <rule_id:0..7>");
                     return;
                 };
                 let removed = self.piconet.policy_mut().delete_rule(rid);
@@ -15976,25 +15866,16 @@ impl<
             #[cfg(not(feature = "slim-bench-cli"))]
             "dm_bridge" => {
                 if self.is_tx_blocked_region_unset() {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] region_unset_rx_only (run 'region <id>')"
-                    );
+                    self.console_err_rx_only();
                     return;
                 }
                 let (peer_hex, msg) = split_first_word(rest);
                 let Some(peer_id) = parse_hex_8(peer_hex) else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] usage: dm_bridge <peer16hex> <text>"
-                    );
+                    self.console_err("usage: dm_bridge <peer16hex> <text>");
                     return;
                 };
                 if !self.send_dm_to_opts(peer_id, msg, true, now) {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] dm_bridge failed (establish Noise_IK via dm_init first)"
-                    );
+                    self.console_err("dm_bridge failed (establish Noise_IK via dm_init first)");
                 }
             }
             "open_status" => {
@@ -16018,30 +15899,11 @@ impl<
                     self.open_sos.pending_relay_count()
                 );
             }
-            "open_tx" => {
+            "open_tx" | "open_urgent" => {
                 if rest.trim().is_empty() {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] empty_open_text"
-                    );
-                } else if !self.send_open_text(rest.trim(), false, now) {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] open_tx_blocked"
-                    );
-                }
-            }
-            "open_urgent" => {
-                if rest.trim().is_empty() {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] empty_open_text"
-                    );
-                } else if !self.send_open_text(rest.trim(), true, now) {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] open_tx_blocked"
-                    );
+                    self.console_err("empty_open_text");
+                } else if !self.send_open_text(rest.trim(), cmd == "open_urgent", now) {
+                    self.console_err("open_tx_blocked");
                 }
             }
             "sos_arm" => {
@@ -16055,32 +15917,20 @@ impl<
                 };
                 if let Some(is_test) = parsed_test {
                     if !self.arm_sos_countdown(is_test, now) {
-                        let _ = writeln!(
-                            ConsoleWriter(&mut self.console),
-                            "[KESTREL ERR] sos_arm_rejected"
-                        );
+                        self.console_err("sos_arm_rejected");
                     }
                 } else {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] invalid_sos_arm_arg"
-                    );
+                    self.console_err("invalid_sos_arm_arg");
                 }
             }
             "sos_abort" => {
                 if !self.abort_sos_countdown(now) {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] no_countdown"
-                    );
+                    self.console_err("no_countdown");
                 }
             }
             "sos_cancel" => {
                 if !self.cancel_sos_incident(now) {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] no_active_sos"
-                    );
+                    self.console_err("no_active_sos");
                 }
             }
             "open_silence" => {
@@ -16092,10 +15942,7 @@ impl<
             }
             "sos_drop_responder" => {
                 if !self.drop_sos_responder_and_reopen(now) {
-                    let _ = writeln!(
-                        ConsoleWriter(&mut self.console),
-                        "[KESTREL ERR] no_active_sos"
-                    );
+                    self.console_err("no_active_sos");
                 }
             }
             "nrf_boot" => {
@@ -16201,11 +16048,7 @@ impl<
                 }
             }
             Err(e) => {
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL ERR] ble_group={:?}",
-                    e
-                );
+                self.console_err_dbg("ble_group", &e);
             }
         }
     }
@@ -16227,81 +16070,14 @@ impl<
             return;
         }
         let Some(peer_id) = self.resolve_ble_peer(rest) else {
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL ERR] ble_pair no_ble_peer"
-            );
+            self.console_err("ble_pair no_ble_peer");
             return;
         };
-        let Some(peer) = self.node.keystore().get(&peer_id).copied() else {
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL ERR] ble_pair peer_not_in_keystore (send ble_beacon first)"
-            );
-            return;
-        };
-        let mut e_priv = [0u8; 32];
-        if self.rng.fill_bytes(&mut e_priv).is_err() {
+        if self.node.keystore().get(&peer_id).is_none() {
+            self.console_err("ble_pair peer_not_in_keystore (send ble_beacon first)");
             return;
         }
-        let Ok(mut hs) = NoiseHandshake::new(
-            self.node.identity(),
-            peer.node_id,
-            peer.ed_pub,
-            peer.x_pub,
-            true,
-            e_priv,
-            None,
-        ) else {
-            return;
-        };
-        let Ok(seq) = self.node.alloc_wire_seq() else {
-            return;
-        };
-        let hdr = FrameHeader {
-            hop_limit: 1,
-            transit_flags: 0,
-            next_hop: 0,
-            relay_id: 0,
-            frame_type: FrameType::DmHandshake,
-            hop_start: 1,
-            want_ack: false,
-            ok_to_bridge: false,
-            is_broadcast: false,
-            qos_class: 1,
-            src_id: *self.node.identity().node_id(),
-            dst_tag: [peer_id[0], peer_id[1], peer_id[2], peer_id[3]],
-            epoch: self.node.epoch(),
-            seq,
-        };
-        let mut frame = [0u8; LORA_MAX_FRAME_LEN];
-        if hdr.encode(&mut frame).is_err() {
-            return;
-        }
-        let imm_hdr = [
-            frame[6], frame[7], frame[8], frame[9], frame[10], frame[11], frame[12], frame[13],
-            frame[14], frame[15], frame[16], frame[17], frame[18], frame[19], frame[20], frame[21],
-            frame[22], frame[23], frame[24], frame[25],
-        ];
-        let mut msg1 = [0u8; 160];
-        let Ok(m1_len) = hs.write_msg1_bound(&imm_hdr, &[], &mut msg1) else {
-            return;
-        };
-        let total = HEADER_LEN + 1 + m1_len;
-        if let Some(s) = frame.get_mut(HEADER_LEN) {
-            *s = HS_STAGE_MSG1;
-        }
-        if let (Some(src), Some(dst)) = (msg1.get(..m1_len), frame.get_mut(HEADER_LEN + 1..total)) {
-            dst.copy_from_slice(src);
-        }
-        if let Some(f) = frame.get(..total) {
-            self.node.record_outbound_frame(self.node.epoch(), seq, f);
-            self.pending_hs = Some(PendingHandshake {
-                peer_id,
-                hs,
-                initiated_ms: now,
-            });
-            let _ = self.enqueue_ble_tx(f, "BLE_HS_MSG1");
+        if self.initiate_dm_to_via(peer_id, now, true) {
             self.set_headline("BLE NOISE_IK TX");
             self.flush_display(now);
         }
@@ -16313,10 +16089,7 @@ impl<
             return;
         }
         let Some(peer_id) = self.resolve_ble_peer("") else {
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL ERR] ble_dm no_ble_peer"
-            );
+            self.console_err("ble_dm no_ble_peer");
             return;
         };
         let mut cbor = [0u8; 160];
@@ -16336,10 +16109,7 @@ impl<
             true,
             &mut frame,
         ) else {
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL ERR] ble_dm no_session"
-            );
+            self.console_err("ble_dm no_session");
             return;
         };
         if let Some(f) = frame.get(..n) {
@@ -16358,10 +16128,7 @@ impl<
             return;
         }
         let Some(peer_id) = self.resolve_ble_peer(rest) else {
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL ERR] ble_skd no_ble_peer"
-            );
+            self.console_err("ble_skd no_ble_peer");
             return;
         };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
@@ -16376,11 +16143,7 @@ impl<
                 }
             }
             Err(e) => {
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL ERR] ble_skd={:?}",
-                    e
-                );
+                self.console_err_dbg("ble_skd", &e);
             }
         }
     }
@@ -16453,10 +16216,7 @@ impl<
         };
         let mut cbor = [0u8; 192];
         let Ok(cbor_len) = env.encode_cbor(&mut cbor) else {
-            let _ = writeln!(
-                ConsoleWriter(&mut self.console),
-                "[KESTREL ERR] ble_gw invalid_envelope"
-            );
+            self.console_err("ble_gw invalid_envelope");
             return;
         };
         let mut frame = [0u8; LORA_MAX_FRAME_LEN];
@@ -16474,11 +16234,7 @@ impl<
                 }
             }
             Err(e) => {
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL ERR] ble_gw_send={:?}",
-                    e
-                );
+                self.console_err_dbg("ble_gw_send", &e);
             }
         }
     }
@@ -17201,8 +16957,8 @@ impl<
                     return true;
                 }
                 Err(_) => {
-                    self.set_headline("DM HELD (LIMIT)");
-                    self.set_last_msg("WILL SEND AT CHECK-IN");
+                    self.set_headline("DM HOLD FULL");
+                    self.set_last_msg("NOT QUEUED (2 MAX)");
                     self.display_dirty = true;
                     return false;
                 }
@@ -17300,6 +17056,7 @@ impl<
     }
 
     #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
+    #[inline(never)]
     fn cmd_gw_rule_add(&mut self, rest: &str) {
         // Syntax: `gw_rule_add <id> <src_fam> <src_tag> <dst_fam> <dst_tag> <kinds_mask> <max_tier> <max_hops> <rate_per_min>`
         let (id_s, r1) = split_first_word(rest);
@@ -17377,11 +17134,7 @@ impl<
                 );
             }
             Err(e) => {
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL ERR] gw_rule_add={:?}",
-                    e
-                );
+                self.console_err_dbg("gw_rule_add", &e);
             }
         }
     }
@@ -17430,6 +17183,7 @@ impl<
     }
 
     #[cfg(feature = "debug-plaintext-cli")]
+    #[inline(never)]
     fn emit_json_state(&mut self, now: u64) {
         let mut nid_hex = [0u8; 16];
         encode_hex_8(self.node.identity().node_id(), &mut nid_hex);
@@ -17677,6 +17431,27 @@ impl<
         let _ = write!(reply_buf, "err ota_release_key_unprovisioned_use_usb_flash");
     }
 
+    #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
+    #[inline(never)]
+    fn log_admin_exec_rf(
+        &mut self,
+        src_str: &str,
+        op: &str,
+        hops_taken: u8,
+        rssi_dbm: i16,
+        snr_db: f32,
+    ) {
+        let _ = writeln!(
+            ConsoleWriter(&mut self.console),
+            "[KESTREL ADMIN_EXEC] from={} op={} hops={} rssi={} snr={}",
+            src_str,
+            op,
+            hops_taken,
+            rssi_dbm,
+            FmtDec2(snr_db)
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_admin_dm(
         &mut self,
@@ -17715,14 +17490,7 @@ impl<
                 self.set_headline("ADMIN STATUS RX");
                 self.set_last_msg(src_str);
                 #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_EXEC] from={} op=GetStatus hops={} rssi={} snr={}",
-                    src_str,
-                    hops_taken,
-                    rssi_dbm,
-                    FmtDec2(snr_db)
-                );
+                self.log_admin_exec_rf(src_str, "GetStatus", hops_taken, rssi_dbm, snr_db);
                 #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 {
                     let _ = (hops_taken, rssi_dbm, snr_db);
@@ -17751,14 +17519,7 @@ impl<
                 self.set_headline("ADMIN CHAL TX");
                 self.set_last_msg(src_str);
                 #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL ADMIN_EXEC] from={} op=RequestChallenge hops={} rssi={} snr={}",
-                    src_str,
-                    hops_taken,
-                    rssi_dbm,
-                    FmtDec2(snr_db)
-                );
+                self.log_admin_exec_rf(src_str, "RequestChallenge", hops_taken, rssi_dbm, snr_db);
                 #[cfg(not(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli"))))]
                 let _ = writeln!(
                     ConsoleWriter(&mut self.console),
@@ -17766,24 +17527,7 @@ impl<
                 );
             }
             Ok(AuthorizedAdminAction::SetRole { admin_id, role }) => {
-                if self.open_sos.is_leaf_forced() {
-                    // RFC-0004 §3.2: keep active DISTRESS originator forced to Leaf until cancel.
-                    self.pre_sos_role = Some(role);
-                } else {
-                    self.node.set_role(role);
-                }
-                self.role_configured = true;
-                let persisted = if self.storage_ok {
-                    let code = match role {
-                        NodeRole::Leaf => 0u8,
-                        NodeRole::Client => 1u8,
-                        NodeRole::RouterBackbone => 2u8,
-                        NodeRole::RouterFill => 3u8,
-                    };
-                    self.storage.write(ROLE_STORAGE_KEY, &[code]).is_ok()
-                } else {
-                    false
-                };
+                let persisted = self.set_and_persist_role(role);
                 let mut reply = FixedStr::<48>::new();
                 let _ = write!(
                     reply,
@@ -18021,11 +17765,7 @@ impl<
                 }
             }
             Err(e) => {
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL ERR] admin_dm={:?}",
-                    e
-                );
+                self.console_err_dbg("admin_dm", &e);
             }
         }
     }
@@ -19301,6 +19041,7 @@ impl<
             && self.radio_ready
             && !self.rescue_attempt.rf_stay_off_home
             && !self.sos_group.is_r4_listen_active()
+            && self.sos_group.r4_pending_idx == SOS_GROUP_R4_NONE
             && !self.open_sos.is_distress_active()
             && !self.open_sos.has_pending_cancel();
         if !eligible {
@@ -19452,6 +19193,9 @@ impl<
         rcfg.coding_rate_denom = preset.coding_rate_denom;
         rcfg.preamble_syms = preset.preamble_syms;
         if self.apply_lora_cfg(rcfg) {
+            self.rendezvous_scan_state = RENDEZVOUS_SCAN_INACTIVE;
+            self.rendezvous_scan_next_ms = 0;
+            self.rendezvous_scan_last_done_ms = now;
             self.sos_group.r4_entry_idx = entry_idx as u8;
             self.sos_group.r4_until_ms = (now as u32).wrapping_add(SOS_GROUP_R4_LISTEN_MS);
             true
@@ -19465,12 +19209,22 @@ impl<
         }
     }
 
-    #[inline(never)]
+    fn clear_r4_for_slot(&mut self, idx: usize, now: u64) {
+        if self.sos_group.r4_entry_idx == idx as u8 {
+            self.exit_r4_targeted_listen(now);
+        }
+        if self.sos_group.r4_pending_idx == idx as u8 {
+            self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
+        }
+    }
+
     fn exit_r4_targeted_listen(&mut self, now: u64) {
         if !self.sos_group.is_r4_listen_active() {
             return;
         }
         self.sos_group.r4_entry_idx = SOS_GROUP_R4_NONE;
+        self.rendezvous_scan_next_ms = 0;
+        self.rendezvous_scan_last_done_ms = now;
         if !self.rescue_attempt.rf_stay_off_home && !self.open_sos.is_distress_active() {
             let _ = self.restore_home_lora_cfg(now);
         }
@@ -19621,12 +19375,7 @@ impl<
                 if let Some(slot) = self.sos_group.holds.get_mut(idx) {
                     *slot = SosGroupHoldEntry::empty();
                 }
-                if self.sos_group.r4_entry_idx == idx as u8 {
-                    self.exit_r4_targeted_listen(now);
-                }
-                if self.sos_group.r4_pending_idx == idx as u8 {
-                    self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
-                }
+                self.clear_r4_for_slot(idx, now);
                 if was_active {
                     let _ = self.node.release_all_held_dms_for_peer(&sender_id, now);
                 }
@@ -19645,10 +19394,10 @@ impl<
                 self.exit_r4_targeted_listen(now);
             }
         } else if self.sos_group.r4_pending_idx != SOS_GROUP_R4_NONE {
-            let pass_pending = self
-                .tx_queue
-                .iter()
-                .any(|s| s.used && matches!(s.tag, "GROUP_SOS_PASS" | "RELAY_LOCAL"));
+            let pass_pending =
+                self.tx_queue.iter().any(|s| {
+                    s.used && matches!(s.tag, "GROUP_SOS_PASS" | "RELAY_LOCAL" | "DM_RETRY")
+                }) || self.node.has_pending_released_held_dm();
             if !pass_pending {
                 let idx = usize::from(self.sos_group.r4_pending_idx);
                 self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
@@ -19770,10 +19519,9 @@ impl<
     #[inline(never)]
     fn handle_sos_group_notice_rx(
         &mut self,
-        group_idx: usize,
         src_id: [u8; 8],
         src_str: &str,
-        notice: SosGroupNotice,
+        notice: &SosGroupNotice,
         raw_frame: &[u8],
         hop_limit: u8,
         already_relayed: bool,
@@ -19824,12 +19572,7 @@ impl<
                 });
                 if hit {
                     matched = true;
-                    if self.sos_group.r4_entry_idx == idx as u8 {
-                        self.exit_r4_targeted_listen(now);
-                    }
-                    if self.sos_group.r4_pending_idx == idx as u8 {
-                        self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
-                    }
+                    self.clear_r4_for_slot(idx, now);
                 }
             }
             if matched {
@@ -19837,12 +19580,7 @@ impl<
                 self.set_headline("GROUP SOS CLEAR");
                 self.set_last_msg(src_str);
                 self.display_dirty = true;
-                let _ = writeln!(
-                    ConsoleWriter(&mut self.console),
-                    "[KESTREL GROUP_SOS] stand_down from={} grp={}",
-                    src_str,
-                    group_idx
-                );
+                self.console.write_str("[KESTREL GROUP_SOS] stand_down\r\n");
             }
             return;
         }
@@ -19858,24 +19596,12 @@ impl<
             return;
         }
 
-        // M6: One live slot per victim `sender_id` across all shared private groups, bounded to 2
+        // M6: One live slot per victim `sender_id` across all shared private groups, bounded to 4
         // entries so two shared groups with the same victim never double-consume hold slots.
-        let slot_idx = self
-            .sos_group
-            .holds
-            .iter()
-            .position(|e| e.is_active() && e.sender_id == src_id)
-            .or_else(|| {
-                self.sos_group
-                    .holds
-                    .iter()
-                    .position(|e| !e.is_active() && !e.is_tombstone())
-            })
-            .or_else(|| self.sos_group.holds.iter().position(|e| e.is_tombstone()))
-            .unwrap_or(0);
+        let slot_idx = self.sos_group.find_hold_slot(&src_id);
 
         let hb_seq6 = (notice.seq & 0x3F) as u8;
-        let (is_new_incident, needs_reshare, is_dup_hb) =
+        let (is_new_incident, needs_reshare, is_dup_hb, evicted_sender) =
             if let Some(e) = self.sos_group.holds.get_mut(slot_idx) {
                 let same_inc = e.is_active()
                     && !e.is_tombstone()
@@ -19895,8 +19621,13 @@ impl<
                     if notice.kind == SosGroupNoticeKind::Heartbeat && !dup_hb {
                         e.set_hb_seq6(hb_seq6);
                     }
-                    (false, false, dup_hb)
+                    (false, false, dup_hb, None)
                 } else {
+                    let evicted = if e.is_active() && !e.is_tombstone() && e.sender_id != src_id {
+                        Some(e.sender_id)
+                    } else {
+                        None
+                    };
                     let mut fl = HOLD_FLAG_ACTIVE | HOLD_FLAG_ALARMED;
                     if notice.off_home {
                         fl |= HOLD_FLAG_OFF_HOME;
@@ -19926,11 +19657,19 @@ impl<
                         flags: fl,
                         listens_and_hb_seq,
                     };
-                    (true, reshare, false)
+                    (true, reshare, false, evicted)
                 }
             } else {
                 return;
             };
+
+        // R-07 Part 1 v3 Half B Bug 1: If a 5th concurrent victim evicted an active hold slot,
+        // release all held DMs for the evicted victim immediately (preventing orphaned
+        // `next_retry_ms = u64::MAX` slots) and clear any R4 state pointing at the recycled slot.
+        if let Some(evicted_peer) = evicted_sender {
+            self.clear_r4_for_slot(slot_idx, now);
+            let _ = self.node.release_all_held_dms_for_peer(&evicted_peer, now);
+        }
 
         // R-07 v2.1 §6 alarm rule: first verified notice/heartbeat for an incident sounds;
         // subsequent heartbeats for the same incident update silently.
@@ -19940,15 +19679,7 @@ impl<
             self.set_last_msg(src_str);
             self.display_dirty = true;
         }
-        let _ = writeln!(
-            ConsoleWriter(&mut self.console),
-            "[KESTREL GROUP_SOS] kind={} from={} grp={} off_home={} alarm={}",
-            notice.kind as u8,
-            src_str,
-            group_idx,
-            notice.off_home,
-            is_new_incident
-        );
+        self.console.write_str("[KESTREL GROUP_SOS] rx\r\n");
 
         // R-07 v2.1 §3.1 member pass-on once: preserve victim's Ed25519 signature by forwarding the
         // raw Mode A frame with `hop_limit - 1` and our 16-bit `relay_id` when KestrelNode did not
@@ -20011,7 +19742,6 @@ impl<
         }
     }
 
-    #[inline(never)]
     fn on_sos_group_distress_rx(&mut self, open_src_id: [u8; 8], incident_id: [u8; 8], now: u64) {
         // M3 match gate: stop R4 targeted listen immediately on first verified DISTRESS matching
         // `(open_pub -> open_src_id, incident_id)`.
@@ -20052,12 +19782,7 @@ impl<
                 }
             });
             if let Some(sender_id) = matched_sender {
-                if self.sos_group.r4_entry_idx == idx as u8 {
-                    self.exit_r4_targeted_listen(now);
-                }
-                if self.sos_group.r4_pending_idx == idx as u8 {
-                    self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
-                }
+                self.clear_r4_for_slot(idx, now);
                 let _ = self.node.release_all_held_dms_for_peer(&sender_id, now);
             }
         }
@@ -21472,6 +21197,12 @@ impl<
                     .write_str("[KESTREL OPEN] sos_resumed_trng_fault_beacon_only\r\n");
             } else {
                 let _ = self.refresh_open_identity_from_storage();
+            }
+            // R-07 Part 1 v3 Half A #1: re-arm group-SOS victim state on boot-resumed real SOS
+            // so heartbeats continue after a power cycle and cancel emits STAND_DOWN to groups.
+            if !self.open_sos.persisted_state().incident_is_test {
+                let inc_id = self.open_sos.persisted_state().incident_id;
+                self.on_sos_group_activated(inc_id, false, boot_ms);
             }
         }
         self.init_open_rec_state_on_boot();
