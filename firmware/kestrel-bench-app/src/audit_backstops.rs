@@ -20982,3 +20982,245 @@ fn r07_part1_v4c_q3_unsaved_restart_accepted_and_recorded_replay_refused() {
     assert!(!victim3.storage_ok);
     assert!(victim3.node.group(0).is_none());
 }
+
+/// Jamming guard (from K US-arm X1 finding): short or wrong-length `DmHandshake` `HS_STAGE_MSG1`
+/// frames MUST be rejected BEFORE spending a pre-decrypt rate-limiter slot in BOTH
+/// `handle_open_rescue_dm_handshake` (exact 192 B Noise body / 219 B wire frame) and
+/// `handle_dm_handshake` (minimum 96 B Noise body / 123 B wire frame), so 27-byte junk floods
+/// cannot exhaust the 2/s pre-decrypt pool.
+#[test]
+fn handshake_msg1_short_or_wrong_len_junk_does_not_burn_limiter_slots() {
+    use kestrel_core::noise::NoiseHandshake;
+    use kestrel_core::routing::RegionId;
+    use kestrel_core::wire::{FrameHeader, FrameType, HEADER_LEN, LORA_MAX_FRAME_LEN};
+
+    let build_junk_msg1 = |src_id: [u8; 8], dst_tag: [u8; 4], seq: u32, noise_body_len: usize| {
+        let mut frame = std::vec![0u8; HEADER_LEN + 1 + noise_body_len];
+        let hdr = FrameHeader {
+            frame_type: FrameType::DmHandshake,
+            hop_limit: 3,
+            hop_start: 3,
+            is_broadcast: false,
+            want_ack: false,
+            ok_to_bridge: false,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            qos_class: 0,
+            src_id,
+            dst_tag,
+            epoch: 1,
+            seq,
+        };
+        hdr.encode(&mut frame).unwrap();
+        frame[HEADER_LEN] = HS_STAGE_MSG1;
+        for (i, b) in frame[HEADER_LEN + 1..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(1);
+        }
+        frame
+    };
+
+    // 1. Open-rescue responder path: 27 B (0 B body), 218 B (191 B body), and 220 B (193 B body)
+    //    junk Msg1 frames in the same 1 s window MUST NOT consume the 2/s global unknown pool.
+    {
+        let (mut victim, v_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [0xA1; 32]);
+        let (mut rescuer, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG3 as u8), [0xA2; 32]);
+        v_sh.now.set(5_000);
+        victim.poll();
+        r_sh.now.set(5_000);
+        rescuer.poll();
+        let _ = take_tx(&v_sh);
+        let _ = take_tx(&r_sh);
+
+        assert!(victim.arm_sos_countdown(false, 10_000));
+        v_sh.now.set(20_500);
+        victim.poll();
+        let _ = take_tx(&v_sh);
+
+        let v_open = victim.open_identity.as_ref().unwrap();
+        let v_open_src = *v_open.open_src_id();
+        let v_open_tag = [v_open_src[0], v_open_src[1], v_open_src[2], v_open_src[3]];
+        let v_inc = victim.open_sos.persisted_state().incident_id;
+
+        // Build a valid 219 B (26 + 1 + 192) open-rescue Msg1 from honest `rescuer`.
+        let r_nid = *rescuer.node.identity().node_id();
+        let mut r_hs = NoiseHandshake::new_open_rescue_initiator(
+            rescuer.node.identity(),
+            v_open_src,
+            v_inc,
+            *v_open.open_pub(),
+            *v_open.open_x25519(),
+            [0x44; 32],
+        )
+        .unwrap();
+        let mut valid_m1 = [0u8; LORA_MAX_FRAME_LEN];
+        let valid_hdr = FrameHeader {
+            frame_type: FrameType::DmHandshake,
+            hop_limit: 3,
+            hop_start: 3,
+            is_broadcast: false,
+            want_ack: false,
+            ok_to_bridge: false,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            qos_class: 0,
+            src_id: r_nid,
+            dst_tag: v_open_tag,
+            epoch: 1,
+            seq: 1,
+        };
+        valid_hdr.encode(&mut valid_m1).unwrap();
+        valid_m1[HEADER_LEN] = HS_STAGE_MSG1;
+        let imm = valid_m1[6..HEADER_LEN].to_vec();
+        let m1_body_len = r_hs
+            .write_open_rescue_msg1_bound(
+                rescuer.node.identity(),
+                &imm,
+                &mut valid_m1[HEADER_LEN + 1..],
+            )
+            .unwrap();
+        assert_eq!(m1_body_len, 192);
+        let valid_frame = valid_m1[..HEADER_LEN + 1 + m1_body_len].to_vec();
+
+        // Flood 6 wrong-length junk frames in the SAME 1-second window (t = 25_000..25_500):
+        // 0 B (27 B wire), 191 B (218 B wire, 1 B short), and 193 B (220 B wire, 1 B long).
+        v_sh.out.borrow_mut().clear();
+        for (idx, body_len) in [0usize, 0, 191, 191, 193, 193].into_iter().enumerate() {
+            let junk = build_junk_msg1(
+                [0xF0, idx as u8, 0, 0, 0, 0, 0, 1],
+                v_open_tag,
+                idx as u32 + 1,
+                body_len,
+            );
+            *v_sh.rx.borrow_mut() = junk;
+            v_sh.irq.set(0x0002);
+            v_sh.dio1.set(true);
+            v_sh.now.set(25_000 + idx as u64 * 50);
+            victim.poll();
+        }
+        let junk_log = v_sh.out.borrow().clone();
+        assert!(
+            !junk_log.contains("HandshakeRateLimit"),
+            "short/wrong-length open-rescue junk MUST NOT burn 2/s limiter slots, got: {junk_log}"
+        );
+
+        // Immediately send the honest rescuer's valid 219 B Msg1 in the SAME 1-second window!
+        v_sh.out.borrow_mut().clear();
+        *v_sh.rx.borrow_mut() = valid_frame;
+        v_sh.irq.set(0x0002);
+        v_sh.dio1.set(true);
+        v_sh.now.set(25_500);
+        victim.poll();
+        let ok_log = v_sh.out.borrow().clone();
+        assert!(
+            !ok_log.contains("HandshakeRateLimit"),
+            "honest rescuer Msg1 MUST NOT be rate-limited after short junk burst, got: {ok_log}"
+        );
+        assert!(
+            ok_log.contains("[KESTREL OPEN_RESCUE_LINK] role=responder"),
+            "honest rescuer Msg1 MUST complete handshake on victim, got: {ok_log}"
+        );
+    }
+
+    // 2. Regular Noise_IK DM path: 27 B (0 B body) and 122 B (95 B body < 96 B min) junk frames
+    //    in the same 1 s window MUST NOT exhaust `allow_handshake` (4 total / 2 unknown per sec).
+    {
+        let (mut resp, r_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xB1; 32]);
+        let (mut init, i_sh) = boot_with_seed(Some(RegionId::Eu868SubG1 as u8), [0xB2; 32]);
+        r_sh.now.set(5_000);
+        resp.poll();
+        i_sh.now.set(5_000);
+        init.poll();
+        let _ = take_tx(&r_sh);
+        let _ = take_tx(&i_sh);
+
+        let r_nid = *resp.node.identity().node_id();
+        let i_nid = *init.node.identity().node_id();
+        let r_tag = [r_nid[0], r_nid[1], r_nid[2], r_nid[3]];
+        let _ = resp.node.keystore_mut().pin_peer(
+            i_nid,
+            *init.node.identity().ed_pub(),
+            *init.node.identity().x_pub(),
+        );
+        let _ = init.node.keystore_mut().pin_peer(
+            r_nid,
+            *resp.node.identity().ed_pub(),
+            *resp.node.identity().x_pub(),
+        );
+
+        let mut hs = NoiseHandshake::new(
+            init.node.identity(),
+            r_nid,
+            *resp.node.identity().ed_pub(),
+            *resp.node.identity().x_pub(),
+            true,
+            [0x55; 32],
+            None,
+        )
+        .unwrap();
+        let mut valid_m1 = [0u8; LORA_MAX_FRAME_LEN];
+        let valid_hdr = FrameHeader {
+            frame_type: FrameType::DmHandshake,
+            hop_limit: 3,
+            hop_start: 3,
+            is_broadcast: false,
+            want_ack: false,
+            ok_to_bridge: false,
+            transit_flags: 0,
+            next_hop: 0,
+            relay_id: 0,
+            qos_class: 0,
+            src_id: i_nid,
+            dst_tag: r_tag,
+            epoch: 1,
+            seq: 1,
+        };
+        valid_hdr.encode(&mut valid_m1).unwrap();
+        valid_m1[HEADER_LEN] = HS_STAGE_MSG1;
+        let imm = valid_m1[6..HEADER_LEN].to_vec();
+        let m1_body_len = hs
+            .write_msg1_bound(&imm, &[], &mut valid_m1[HEADER_LEN + 1..])
+            .unwrap();
+        assert_eq!(m1_body_len, 96);
+        let valid_frame = valid_m1[..HEADER_LEN + 1 + m1_body_len].to_vec();
+
+        // Flood 6 short junk frames (0 B and 95 B body) in the SAME 1-second window.
+        r_sh.out.borrow_mut().clear();
+        for (idx, body_len) in [0usize, 0, 95, 95, 0, 95].into_iter().enumerate() {
+            let junk = build_junk_msg1(
+                [0xE0, idx as u8, 0, 0, 0, 0, 0, 1],
+                r_tag,
+                idx as u32 + 1,
+                body_len,
+            );
+            *r_sh.rx.borrow_mut() = junk;
+            r_sh.irq.set(0x0002);
+            r_sh.dio1.set(true);
+            r_sh.now.set(30_000 + idx as u64 * 50);
+            resp.poll();
+        }
+        let junk_log = r_sh.out.borrow().clone();
+        assert!(
+            !junk_log.contains("HandshakeRateLimit"),
+            "short regular DM Msg1 junk MUST NOT burn allow_handshake slots, got: {junk_log}"
+        );
+
+        // Immediately feed honest peer's valid 123 B Msg1 in the SAME 1-second window!
+        r_sh.out.borrow_mut().clear();
+        *r_sh.rx.borrow_mut() = valid_frame;
+        r_sh.irq.set(0x0002);
+        r_sh.dio1.set(true);
+        r_sh.now.set(30_500);
+        resp.poll();
+        let ok_log = r_sh.out.borrow().clone();
+        assert!(
+            !ok_log.contains("HandshakeRateLimit"),
+            "honest DM Msg1 MUST NOT be rate-limited after short junk burst, got: {ok_log}"
+        );
+        assert!(
+            resp.node.has_dm_session(&i_nid),
+            "honest DM Msg1 MUST establish session on responder, got: {ok_log}"
+        );
+    }
+}

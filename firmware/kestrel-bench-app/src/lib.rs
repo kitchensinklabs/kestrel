@@ -12391,6 +12391,11 @@ impl<
         let msg = body.get(1..).unwrap_or(&[]);
 
         if stage == HS_STAGE_MSG1 {
+            // Jamming guard: reject truncated Msg1 frames before spending a pre-decrypt rate-limiter
+            // slot so 27-byte junk frames cannot exhaust `allow_handshake`.
+            if msg.len() < kestrel_core::noise::NOISE_IK_MSG1_MIN_LEN {
+                return;
+            }
             // RFC-0004 §4.0 / §4.0a (`F-01`): While `region.bin` is unset on a LoRa board,
             // DM_HANDSHAKE Msg1 AND Msg2 remain strictly suppressed on LoRa (only BLE replies
             // proceed; the §4.0a LoRa exception is strictly limited to the DISTRESS family).
@@ -20627,6 +20632,12 @@ impl<
             return false;
         }
         let msg = body.get(1..).unwrap_or(&[]);
+        // Jamming guard (K US-arm X1): reject short or oversized open-rescue Msg1 frames BEFORE
+        // spending a pre-decrypt 2/s global unknown slot (valid open-rescue Msg1 is strictly 192 B
+        // Noise body / 219 B wire frame; raises junk-flood airtime cost ~4x).
+        if msg.len() != kestrel_core::noise::OPEN_RESCUE_MSG1_LEN {
+            return true;
+        }
         let reply_slot = self.reply_ble_slot_for(&hdr.src_id, ble_slot, now);
         let mut src_hex = [0u8; 16];
         encode_hex_8(&hdr.src_id, &mut src_hex);
