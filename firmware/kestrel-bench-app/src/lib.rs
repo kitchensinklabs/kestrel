@@ -14859,7 +14859,7 @@ impl<
         self.handle_debug_plaintext_command(line, now);
     }
 
-    #[cfg(feature = "debug-plaintext-cli")]
+    #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
     fn parse_bool_str(s: &str) -> Option<bool> {
         match s {
             "on" | "1" | "true" => Some(true),
