@@ -8151,6 +8151,24 @@ impl<
             if self.fault_mode.is_none() {
                 self.poll_sos_group(now);
                 self.poll_rescuer_state(now);
+            } else if self.sos_group.is_r4_listen_active()
+                || self.sos_group.is_announcing_off_home()
+                || self.sos_group.is_hb_listen_off_home()
+            {
+                let was_r4 = self.sos_group.is_r4_listen_active();
+                self.sos_group.r4_entry_idx = SOS_GROUP_R4_NONE;
+                self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
+                self.sos_group.set_group_mask(0);
+                if self.open_sos.is_distress_active() && self.sos_group.is_off_home() {
+                    self.sos_group.phase = SOS_GROUP_PHASE_ON_RENDEZVOUS;
+                    let preset = self.region.sos_rendezvous();
+                    let _ = self.ensure_sos_rendezvous_configured(preset);
+                } else {
+                    self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
+                    if was_r4 {
+                        let _ = self.restore_home_lora_cfg(now);
+                    }
+                }
             }
             self.refresh_fault_status_line();
         }
@@ -8781,9 +8799,10 @@ impl<
             && !defer_home_for_rdv_rx
             && !victim_stay
             && !r4_rx_only;
-        let allow_sos = !self.sos_group.is_announcing_off_home()
-            && !self.sos_group.is_hb_listen_off_home()
-            && !r4_rx_only;
+        let allow_sos = sos_only_fault
+            || (!self.sos_group.is_announcing_off_home()
+                && !self.sos_group.is_hb_listen_off_home()
+                && !r4_rx_only);
         let ready_idx = select_ready_tx_slot_opts(&self.tx_queue, now, allow_non_sos, allow_sos);
         if let Some(idx) = ready_idx {
             let mut copy = [0u8; LORA_MAX_FRAME_LEN];
@@ -19759,13 +19778,16 @@ impl<
             return;
         }
         // R-07 v2.1 §3.1 & §4 need 1: up to 2 private Mode A groups; NEVER Mode B or public
-        // `BENCH_GROUP_ID`.
+        // `BENCH_GROUP_ID`, and NEVER announce private groups during fault mode (ordinary TX is
+        // disabled and `poll_sos_group` does not run, so entering ANNOUNCING would strand DISTRESS).
         let mut mask = 0u8;
-        for g_idx in 0..2usize {
-            if self.node.group(g_idx).is_some_and(|g| {
-                g.mode() == GroupMode::SignedSenderKeys && g.group_id() != &BENCH_GROUP_ID
-            }) {
-                mask |= 1u8 << g_idx;
+        if self.fault_mode.is_none() {
+            for g_idx in 0..2usize {
+                if self.node.group(g_idx).is_some_and(|g| {
+                    g.mode() == GroupMode::SignedSenderKeys && g.group_id() != &BENCH_GROUP_ID
+                }) {
+                    mask |= 1u8 << g_idx;
+                }
             }
         }
         let off_home = self.home_differs_from_rendezvous();
@@ -19826,7 +19848,12 @@ impl<
         }
         let mask = self.sos_group.group_mask();
         let inc_id = self.sos_group.active_incident_id;
-        if mask != 0 && inc_id != [0u8; 8] && !self.ble_only && self.region_configured {
+        if mask != 0
+            && inc_id != [0u8; 8]
+            && !self.ble_only
+            && self.region_configured
+            && self.fault_mode.is_none()
+        {
             let _ = self.send_sos_group_notice_to_mask(SosGroupNoticeKind::StandDown, now);
             self.sos_group.phase = SOS_GROUP_PHASE_STAND_DOWN;
             self.sos_group.set_stand_down_left(2);
