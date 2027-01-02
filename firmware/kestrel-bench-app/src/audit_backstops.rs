@@ -24630,3 +24630,86 @@ fn review_med2_cancel_marks_persist_in_degraded_fault_with_trusted_store() {
         );
     }
 }
+
+/// Combined review Medium #3 (`@claude` 1798869934855, attaches to Item 1):
+/// Starting this device's own SOS (real SOS with a private Mode A group OR a `DISTRESS_TEST`
+/// drill) while in an R4 receive-only targeted listen (`869.525 MHz` rendezvous) previously
+/// cleared `r4_entry_idx` without restoring home `868.100 MHz`, causing `GROUP_SOS` notices to
+/// transmit on rendezvous and leaving drills parked on rendezvous.
+#[test]
+fn review_med3_own_sos_during_r4_listen_restores_home_for_group_notice_and_drill() {
+    let setup_in_r4 = |seed: u8| {
+        let backing = Rc::new(RefCell::new(HashMap::new()));
+        backing.borrow_mut().insert(
+            "region.bin".to_string(),
+            std::vec![RegionId::Eu868SubG1 as u8],
+        );
+        let (mut app, sh) = boot_on_backing(backing, Rng([seed; 32], 0));
+        let mut grp =
+            GroupChannel::<16>::new([0x91; 32], GroupMode::SignedSenderKeys, None).unwrap();
+        let own_id = app.node_id();
+        let _ = grp.allow_member(own_id);
+        let _ = grp.set_sender_chain(own_id, [0x44; 32]);
+        let _ = app.node.install_group(grp);
+
+        // Seed an active hold slot and enter R4 targeted listen on 869.525 MHz.
+        app.sos_group.holds[0] = SosGroupHoldEntry {
+            sender_id: [0xEE; 8],
+            incident_id: [0x33; 8],
+            expiry_ms: 500_000,
+            flags: 0x01, // active
+            ..SosGroupHoldEntry::empty()
+        };
+        assert!(app.enter_r4_targeted_listen(0, 20_000));
+        assert!(app.is_r4_targeted_listen_active());
+        assert_eq!(app.lora_cfg.frequency_hz, 869_525_000);
+        let _ = take_tx(&sh);
+        sh.tx_rf_params.borrow_mut().clear();
+        (app, sh)
+    };
+
+    let home_reg = (((868_100_000u64 << 25) + 16_000_000) / 32_000_000) as u32;
+
+    // Case A: Real SOS with Mode A group started mid-R4 listen -> GROUP_SOS MUST go out on HOME!
+    let (mut app_a, sh_a) = setup_in_r4(0xC1);
+    assert!(app_a.arm_sos_countdown(false, 25_000));
+    for t in (35_000u64..=37_000).step_by(200) {
+        sh_a.now.set(t);
+        app_a.poll();
+    }
+    assert!(!app_a.is_r4_targeted_listen_active());
+    let txs_a = take_tx(&sh_a);
+    let rf_a = sh_a.tx_rf_params.borrow().clone();
+    let group_notice_freqs: Vec<u32> = txs_a
+        .iter()
+        .zip(rf_a.iter())
+        .filter(|(f, _)| {
+            FrameHeader::decode(f, LORA_MAX_FRAME_LEN)
+                .is_ok_and(|h| h.frame_type == FrameType::GroupData)
+        })
+        .map(|(_, &(freg, _, _))| freg)
+        .collect();
+    assert!(
+        !group_notice_freqs.is_empty(),
+        "real SOS with Mode A group must transmit GROUP_SOS notice"
+    );
+    assert!(
+        group_notice_freqs.iter().all(|&freg| freg == home_reg),
+        "Medium #3: GROUP_SOS notice started mid-R4 listen MUST transmit on home 868.100 MHz ({home_reg:#x}), got {group_notice_freqs:x?} (txs={} rf={})",
+        txs_a.len(),
+        rf_a.len()
+    );
+
+    // Case B: DISTRESS_TEST drill started mid-R4 listen -> radio MUST restore home 868.100 MHz!
+    let (mut app_b, sh_b) = setup_in_r4(0xC2);
+    assert!(app_b.arm_sos_countdown(true, 25_000));
+    for t in (35_000u64..=37_000).step_by(200) {
+        sh_b.now.set(t);
+        app_b.poll();
+    }
+    assert!(!app_b.is_r4_targeted_listen_active());
+    assert_eq!(
+        app_b.lora_cfg.frequency_hz, 868_100_000,
+        "Medium #3: DISTRESS_TEST drill started mid-R4 listen must restore home 868.100 MHz"
+    );
+}

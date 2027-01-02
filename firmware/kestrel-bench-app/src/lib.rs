@@ -19764,6 +19764,7 @@ impl<
         boot_resume: bool,
         now: u64,
     ) {
+        let was_r4 = self.sos_group.is_r4_listen_active();
         self.sos_group.r4_entry_idx = SOS_GROUP_R4_NONE;
         self.sos_group.r4_pending_idx = SOS_GROUP_R4_NONE;
         // R-07 Part 1 v4 B2: when this device's own real SOS starts, release all heartbeat-held
@@ -19772,6 +19773,9 @@ impl<
             let _ = self.node.release_all_held_dms(now);
         }
         if is_test || self.ble_only || !self.region_configured {
+            if was_r4 && !self.ble_only && self.region_configured {
+                let _ = self.restore_home_lora_cfg(now);
+            }
             self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
             self.sos_group.set_group_mask(0);
             self.sos_group.set_off_home(false);
@@ -19822,6 +19826,9 @@ impl<
         self.sos_group.set_off_home(off_home);
         self.sos_group.packed_ctrl &= !(1 << 7); // clear has_rescue_rx
         if mask != 0 {
+            if was_r4 {
+                let _ = self.restore_home_lora_cfg(now);
+            }
             self.sos_group.phase = SOS_GROUP_PHASE_ANNOUNCING;
             self.sos_group.set_tries_left(2);
             self.sos_group.deadline_ms = now_u32.wrapping_add(SOS_GROUP_ANNOUNCE_CAP_MS);
@@ -19831,6 +19838,9 @@ impl<
             self.sos_group.set_tries_left(0);
             self.sos_group.deadline_ms = now_u32.wrapping_add(SOS_GROUP_HB_FIRST_MS);
         } else {
+            if was_r4 {
+                let _ = self.restore_home_lora_cfg(now);
+            }
             self.sos_group.phase = SOS_GROUP_PHASE_IDLE;
             self.sos_group.set_tries_left(0);
         }
