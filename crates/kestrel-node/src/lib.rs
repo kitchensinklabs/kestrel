@@ -470,12 +470,20 @@ pub const DEFAULT_MAX_GROUP_RELAY_SOURCES: usize = 40;
 /// Sized to `40 == 2 * BEACON_RELAY_MAX_GLOBAL` so at most `2 * max_global` live buckets across a
 /// `60 s` tumbling window boundary can never evict an active source early.
 pub const DEFAULT_MAX_BEACON_RELAY_SOURCES: usize = 40;
+/// Number of `KestrelNode::sessions` slots reserved exclusively for pinned peers.
+pub const PINNED_SESSION_RESERVE: usize = 2;
+/// Maximum simultaneous `sos_protected_peers` (active post-SOS rescue responders).
+pub const SOS_PROTECTED_PEER_CAP: usize = 2;
 
 const _: () =
     assert!(DEFAULT_MAX_OPAQUE_SOURCES >= 2 * (OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL as usize));
 const _: () =
     assert!(DEFAULT_MAX_GROUP_RELAY_SOURCES >= 2 * (OPAQUE_RELAY_RFC_DEFAULT_MAX_GLOBAL as usize));
 const _: () = assert!(DEFAULT_MAX_BEACON_RELAY_SOURCES >= 2 * (BEACON_RELAY_MAX_GLOBAL as usize));
+const _: () = assert!(
+    8usize.saturating_sub(PINNED_SESSION_RESERVE)
+        >= SOS_PROTECTED_PEER_CAP + kestrel_core::routing::MAX_HELD_DMS_TOTAL
+);
 
 /// Unified zero-heap Kestrel mesh node state machine.
 #[allow(clippy::struct_excessive_bools)]
@@ -529,13 +537,14 @@ pub struct KestrelNode<
     defer_tx_accounting: bool,
     lora_tx_enabled: bool,
     last_promoted_peer: Option<[u8; 8]>,
-    /// Peer ID of the oldest heartbeat-held `Private` DM slot reclaimed to make room for a rescue
-    /// DM (`R-07 Part 1 v4b Q1`), cleared when read via [`Self::take_last_reclaimed_held_dm_peer`].
-    last_reclaimed_held_dm_peer: Option<[u8; 8]>,
+    /// 2-slot FIFO of evicted/reclaimed heartbeat-held `Private` DM peers `(peer_id, session_evict)`
+    /// (`R-07 Part 1 v4b Q1` rescue reclaim + Round 3 Tier-4 session-table eviction), drained via
+    /// [`Self::take_next_held_dm_eviction`] / [`Self::take_last_reclaimed_held_dm_peer`].
+    reclaimed_held_dm_peers: [Option<([u8; 8], bool)>; 2],
     /// Optional caller-supplied protected peer IDs (e.g., active post-SOS rescue responders)
     /// shielded from `KeyStore` `Observed` LRU eviction, `NeighborTable` eviction, and DM session
     /// eviction/idle reaping (`F-05`, zero coupling to `open_sos`).
-    sos_protected_peers: [Option<[u8; 8]>; 2],
+    sos_protected_peers: [Option<[u8; 8]>; SOS_PROTECTED_PEER_CAP],
     /// Optional unlinkable `open_src_id` for RFC-0003 §6.4 (`R-01`) `open_x25519` rescue DM
     /// dispatch (`dst_tag == open_src_id[0..4]` routes strictly to `is_open_rescue == true` slots).
     open_src_id: Option<[u8; 8]>,
@@ -625,6 +634,9 @@ impl<
         max_hourly_duty_permille: u32,
         mut boot_trng_secret: Option<[u8; 32]>,
     ) -> Self {
+        const {
+            assert!(MAX_SESSIONS >= 2, "KestrelNode requires MAX_SESSIONS >= 2");
+        }
         let clamped_epoch = if epoch == 0 { 1 } else { epoch };
         let mut id_res_key =
             identity.derive_boot_domain_key(b"kestrel-v1-neighbor-reservoir", clamped_epoch);
@@ -692,8 +704,8 @@ impl<
             defer_tx_accounting: false,
             lora_tx_enabled: true,
             last_promoted_peer: None,
-            last_reclaimed_held_dm_peer: None,
-            sos_protected_peers: [None; 2],
+            reclaimed_held_dm_peers: [None; 2],
+            sos_protected_peers: [None; SOS_PROTECTED_PEER_CAP],
             open_src_id: None,
             open_epoch: 1,
             open_rescue_seq: 0,
@@ -2398,10 +2410,29 @@ impl<
             .poll_due_retry(now_ms, &mut self.next_hops, out)
     }
 
-    /// Take and clear the peer ID of any heartbeat-held `Private` DM slot reclaimed by the most
-    /// recent rescue DM transmission (`R-07 Part 1 v4b Q1`).
+    fn push_reclaimed_held_dm_peer(&mut self, peer: [u8; 8], session_evict: bool) {
+        if self.reclaimed_held_dm_peers[0].is_none() {
+            self.reclaimed_held_dm_peers[0] = Some((peer, session_evict));
+        } else if self.reclaimed_held_dm_peers[1].is_none() {
+            self.reclaimed_held_dm_peers[1] = Some((peer, session_evict));
+        } else {
+            self.reclaimed_held_dm_peers[0] = self.reclaimed_held_dm_peers[1];
+            self.reclaimed_held_dm_peers[1] = Some((peer, session_evict));
+        }
+    }
+
+    /// Pop the next evicted/reclaimed heartbeat-held `Private` DM peer along with its reason
+    /// (`true` = Tier-4 full-table session eviction, `false` = rescue DM queue reclaim).
+    pub fn take_next_held_dm_eviction(&mut self) -> Option<([u8; 8], bool)> {
+        let out = self.reclaimed_held_dm_peers[0].take();
+        self.reclaimed_held_dm_peers[0] = self.reclaimed_held_dm_peers[1].take();
+        out
+    }
+
+    /// Take and clear the next peer ID of any heartbeat-held `Private` DM slot reclaimed by a
+    /// rescue DM transmission or evicted under Tier-4 full-table fallback (`R-07 Part 1 v4b Q1`).
     pub fn take_last_reclaimed_held_dm_peer(&mut self) -> Option<[u8; 8]> {
-        self.last_reclaimed_held_dm_peer.take()
+        self.take_next_held_dm_eviction().map(|(p, _)| p)
     }
 
     /// Poll for a reliable DM whose final attempt (#3) has genuinely timed out without an ACK (`KC-04`).
@@ -2802,13 +2833,20 @@ impl<
         let mut tier3_recent_grp_idle: Option<(usize, u64)> = None;
         let mut tier3_recent_idle: Option<(usize, u64)> = None;
         let mut tier3_recent_any: Option<(usize, u64)> = None;
+        let mut tier4_held_dm_oldest: Option<(usize, u64)> = None;
         for (i, slot) in self.sessions.iter().enumerate() {
             if let Some(st) = slot {
                 let st_pinned = self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned);
                 let st_sos_protected = self.sos_protected_peers.contains(&Some(st.peer_id));
+                if st_pinned || st_sos_protected {
+                    continue;
+                }
                 let st_has_held_dm = st.session_kind == DmSessionKind::Private
                     && self.reliable_dm.has_held_or_deferred_for(&st.peer_id);
-                if st_pinned || st_sos_protected || st_has_held_dm {
+                if st_has_held_dm {
+                    if tier4_held_dm_oldest.is_none_or(|(_, ts)| st.last_activity_ms <= ts) {
+                        tier4_held_dm_oldest = Some((i, st.last_activity_ms));
+                    }
                     continue;
                 }
                 if !st.local_engaged && !st.exchanged_dm {
@@ -2882,7 +2920,8 @@ impl<
         let victim_idx = tier1_victim
             .or_else(|| tier2_oldest.map(|(i, _)| i))
             .or_else(|| tier3_expired_oldest.map(|(i, _)| i))
-            .or_else(|| tier3_recent_victim.map(|(i, _)| i));
+            .or_else(|| tier3_recent_victim.map(|(i, _)| i))
+            .or_else(|| tier4_held_dm_oldest.map(|(i, _)| i));
         if let Some(vi) = victim_idx {
             let mut evicted_peer: Option<([u8; 8], DmSessionKind)> = None;
             if let Some(slot) = self.sessions.get_mut(vi) {
@@ -2906,7 +2945,12 @@ impl<
                 });
             }
             if let Some((ep, ep_kind)) = evicted_peer {
+                let had_held = ep_kind == DmSessionKind::Private
+                    && self.reliable_dm.has_held_or_deferred_for(&ep);
                 self.reliable_dm.purge_peer_session_kind(&ep, ep_kind);
+                if had_held {
+                    self.push_reclaimed_held_dm_peer(ep, true);
+                }
             }
             self.reliable_dm
                 .purge_peer_encrypted_session_kind(&peer_id, session_kind);
@@ -3159,6 +3203,24 @@ impl<
     pub fn remove_dm_session(&mut self, peer_id: &[u8; 8]) -> bool {
         self.reliable_dm
             .purge_peer_session_kind(peer_id, DmSessionKind::Private);
+        for slot in &mut self.sessions {
+            if let Some(st) = slot {
+                if &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private {
+                    *slot = None;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Tear down a stale `Private` DM session before automatic `KC-04` re-handshake: purges
+    /// stale already-encrypted ciphertexts while preserving unencrypted heartbeat-held plaintext
+    /// so it encrypts cleanly once the fresh session installs (`forget_peer`/`re_pair` still use
+    /// [`Self::remove_dm_session`] to wipe explicitly).
+    pub fn remove_dm_session_keep_held(&mut self, peer_id: &[u8; 8]) -> bool {
+        self.reliable_dm
+            .purge_peer_encrypted_session_kind(peer_id, DmSessionKind::Private);
         for slot in &mut self.sessions {
             if let Some(st) = slot {
                 if &st.peer_id == peer_id && st.session_kind == DmSessionKind::Private {
@@ -3830,6 +3892,12 @@ impl<
         // Reserve worst-case DM overhead (HEADER_LEN + 36-byte DH ratchet header + 16-byte AEAD tag)
         // so deferred encryption at release time is guaranteed to fit within `LORA_MAX_FRAME_LEN`.
         const MAX_HELD_DM_PLAINTEXT: usize = LORA_MAX_FRAME_LEN - HEADER_LEN - 36 - 16;
+        const {
+            assert!(
+                MAX_SESSIONS > PINNED_SESSION_RESERVE + SOS_PROTECTED_PEER_CAP,
+                "heartbeat DM holds require MAX_SESSIONS > PINNED_SESSION_RESERVE + SOS_PROTECTED_PEER_CAP so >= 1 unpinned slot stays evictable"
+            );
+        }
         if now_ms == 0 || payload_cbor.is_empty() || payload_cbor.len() > MAX_HELD_DM_PLAINTEXT {
             return Err(NodeError::InvalidInput);
         }
@@ -4028,7 +4096,6 @@ impl<
                         .saturating_add(effective_relays.saturating_mul(per_hop_rtt))
                         .saturating_add(jitter)
                 };
-                self.last_reclaimed_held_dm_peer = None;
                 let (tracked, evicted_peer) = self.reliable_dm.track_with_session_kind_evict(
                     peer_id,
                     epoch,
@@ -4043,8 +4110,8 @@ impl<
                 if !tracked {
                     self.security_counters.table_full_drops =
                         self.security_counters.table_full_drops.saturating_add(1);
-                } else if evicted_peer.is_some() {
-                    self.last_reclaimed_held_dm_peer = evicted_peer;
+                } else if let Some(ep) = evicted_peer {
+                    self.push_reclaimed_held_dm_peer(ep, false);
                 }
             }
         }
@@ -6977,5 +7044,167 @@ mod tests {
             .decrypt_dm(&out[..retry.frame_len], &mut dec)
             .expect("released held DM must decrypt under Bob's fresh post-rehandshake session");
         assert_eq!(&dec[..pt_len], b"\xa1\x01\x64hold");
+    }
+
+    /// Combined review Round 3 Medium #1 (`@claude` 1798876861772, `@duet` 1798876946188,
+    /// `@muse` 1798876983171):
+    /// Fill all 6 unpinned slots of `KestrelNode<16, 8, 2>` with 4 distinct held-DM peers +
+    /// 2 distinct `sos_protected` peers. A 7th unpinned stranger handshake MUST still succeed
+    /// (never `TableFull`) by evicting the oldest held-DM peer via Tier 4, purging its held DM
+    /// cleanly (never orphaned), and recording exactly one eviction notice (plus preserving two
+    /// back-to-back notices in the 2-slot queue without losing either).
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
+    fn review_med5_round3_full_table_4_held_2_sos_evicts_oldest_and_notifies() {
+        let mk_sess = |a: &NodeIdentity, b: &NodeIdentity, seed: u8| {
+            let mut hi = NoiseHandshake::new(
+                a,
+                *b.node_id(),
+                *b.ed_pub(),
+                *b.x_pub(),
+                true,
+                [seed; 32],
+                None,
+            )
+            .unwrap();
+            let mut hr = NoiseHandshake::new(
+                b,
+                *a.node_id(),
+                *a.ed_pub(),
+                *a.x_pub(),
+                false,
+                [seed.wrapping_add(1); 32],
+                None,
+            )
+            .unwrap();
+            let imm = [seed; 20];
+            let mut m1 = [0u8; 255];
+            let n1 = hi.write_msg1_bound(&imm, &[], &mut m1).unwrap();
+            let mut p1 = [0u8; 64];
+            let _ = hr.read_msg1_bound(&imm, &m1[..n1], &mut p1).unwrap();
+            let mut m2 = [0u8; 160];
+            let (n2, sess_r) = hr.write_msg2_bound(&imm, &[], &mut m2).unwrap();
+            let mut pt = [0u8; 64];
+            let (_, sess_i) = hi.try_read_msg2_bound(&imm, &m2[..n2], &mut pt).unwrap();
+            (sess_i, sess_r)
+        };
+
+        let alice_id = NodeIdentity::from_seeds([0xD1; 32], [0xD2; 32]).unwrap();
+        let mut alice: KestrelNode<16, 8, 2> = KestrelNode::new(
+            NodeIdentity::from_seeds([0xD1; 32], [0xD2; 32]).unwrap(),
+            NodeRole::Client,
+            1,
+            1_000,
+        )
+        .unwrap();
+        alice.set_lora_tx_enabled(true);
+
+        // 4 distinct unpinned peers with active heartbeat-held DMs (oldest at idx 0, t = 10_000).
+        let mut held_nids = [[0u8; 8]; 4];
+        let mut out = [0u8; LORA_MAX_FRAME_LEN];
+        for (idx, dst) in held_nids.iter_mut().enumerate() {
+            let s = 0x10 + idx as u8;
+            let pid = NodeIdentity::from_seeds([s; 32], [s ^ 0x5A; 32]).unwrap();
+            let nid = *pid.node_id();
+            *dst = nid;
+            let _ = alice
+                .keystore_mut()
+                .restore_observed(nid, *pid.ed_pub(), *pid.x_pub(), 1, 1);
+            let (sess, _) = mk_sess(&alice_id, &pid, 0x20 + (idx as u8) * 2);
+            alice
+                .install_dm_session_at(nid, sess, 10_000 + (idx as u64) * 10_000)
+                .unwrap();
+            alice
+                .send_dm_held_for_heartbeat(
+                    nid,
+                    b"\xa1\x01\x62hi",
+                    3,
+                    15_000 + (idx as u64) * 10_000,
+                    &mut out,
+                )
+                .unwrap();
+            assert_eq!(alice.held_dm_count_for(&nid), 1);
+        }
+
+        // 2 distinct unpinned `sos_protected` peers filling slots 5 and 6 of `unpinned_cap = 6`.
+        let mut sos_nids = [[0u8; 8]; 2];
+        for (idx, dst) in sos_nids.iter_mut().enumerate() {
+            let s = 0x50 + idx as u8;
+            let pid = NodeIdentity::from_seeds([s; 32], [s ^ 0x5A; 32]).unwrap();
+            let nid = *pid.node_id();
+            *dst = nid;
+            let _ = alice
+                .keystore_mut()
+                .restore_observed(nid, *pid.ed_pub(), *pid.x_pub(), 1, 1);
+            let (sess, _) = mk_sess(&alice_id, &pid, 0x60 + (idx as u8) * 2);
+            alice
+                .install_dm_session_at(nid, sess, 60_000 + (idx as u64) * 10_000)
+                .unwrap();
+        }
+        alice.set_sos_protected_peers([Some(sos_nids[0]), Some(sos_nids[1])]);
+
+        // 7th unpinned stranger arrives -> MUST NOT TableFull; evicts oldest held-DM peer (held_nids[0]).
+        let s1 = NodeIdentity::from_seeds([0x81; 32], [0x82; 32]).unwrap();
+        let s1_nid = *s1.node_id();
+        let _ = alice
+            .keystore_mut()
+            .restore_observed(s1_nid, *s1.ed_pub(), *s1.x_pub(), 1, 1);
+        let (_, s1_resp) = mk_sess(&s1, &alice_id, 0x91);
+        let _ = alice
+            .install_responder_dm_session(s1_nid, 1, s1_resp, 90_000)
+            .expect("Round 3 #1: 4 held + 2 sos_protected MUST NOT TableFull a new unpinned peer");
+
+        assert!(alice.has_dm_session(&s1_nid));
+        assert!(!alice.has_dm_session(&held_nids[0]));
+        assert_eq!(
+            alice.held_dm_count_for(&held_nids[0]),
+            0,
+            "Round 3 #1: evicted tier-4 held DM must be purged cleanly, never orphaned"
+        );
+        assert_eq!(
+            alice.take_last_reclaimed_held_dm_peer(),
+            Some(held_nids[0]),
+            "Round 3 #1: exactly one eviction notice for oldest held-DM peer must be queued"
+        );
+        assert_eq!(alice.take_last_reclaimed_held_dm_peer(), None);
+
+        // Verify 2-slot notice queue holds two back-to-back evictions without dropping either.
+        // Upgrade s1 to recent Tier 3 (`t = 95_000`, within 10 min) so unsolicited strangers
+        // cannot evict it; s3 then evicts held_nids[1], upgrade s3 to recent Tier 3, and s4
+        // evicts held_nids[2] back-to-back without draining in between!
+        let (s1_own, _) = mk_sess(&alice_id, &s1, 0x95);
+        alice.install_dm_session_at(s1_nid, s1_own, 95_000).unwrap();
+        let s3 = NodeIdentity::from_seeds([0x85; 32], [0x86; 32]).unwrap();
+        let s3_nid = *s3.node_id();
+        let _ = alice
+            .keystore_mut()
+            .restore_observed(s3_nid, *s3.ed_pub(), *s3.x_pub(), 1, 1);
+        let (_, s3_resp) = mk_sess(&s3, &alice_id, 0xA5);
+        let _ = alice
+            .install_responder_dm_session(s3_nid, 1, s3_resp, 105_000)
+            .unwrap();
+        let (s3_own, _) = mk_sess(&alice_id, &s3, 0xA9);
+        alice
+            .install_dm_session_at(s3_nid, s3_own, 106_000)
+            .unwrap();
+        let s4 = NodeIdentity::from_seeds([0x87; 32], [0x88; 32]).unwrap();
+        let s4_nid = *s4.node_id();
+        let _ = alice
+            .keystore_mut()
+            .restore_observed(s4_nid, *s4.ed_pub(), *s4.x_pub(), 1, 1);
+        let (_, s4_resp) = mk_sess(&s4, &alice_id, 0xB1);
+        let _ = alice
+            .install_responder_dm_session(s4_nid, 1, s4_resp, 110_000)
+            .unwrap();
+
+        assert_eq!(alice.take_last_reclaimed_held_dm_peer(), Some(held_nids[1]));
+        assert_eq!(alice.take_last_reclaimed_held_dm_peer(), Some(held_nids[2]));
+        assert_eq!(alice.take_last_reclaimed_held_dm_peer(), None);
     }
 }
