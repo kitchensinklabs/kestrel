@@ -541,6 +541,8 @@ pub struct KestrelNode<
     /// (`R-07 Part 1 v4b Q1` rescue reclaim + Round 3 Tier-4 session-table eviction), drained via
     /// [`Self::take_next_held_dm_eviction`] / [`Self::take_last_reclaimed_held_dm_peer`].
     reclaimed_held_dm_peers: [Option<([u8; 8], bool)>; 2],
+    /// Count of older held-DM eviction notices overwritten in the 2-slot FIFO before draining.
+    reclaimed_held_dm_drops: u32,
     /// Optional caller-supplied protected peer IDs (e.g., active post-SOS rescue responders)
     /// shielded from `KeyStore` `Observed` LRU eviction, `NeighborTable` eviction, and DM session
     /// eviction/idle reaping (`F-05`, zero coupling to `open_sos`).
@@ -705,6 +707,7 @@ impl<
             lora_tx_enabled: true,
             last_promoted_peer: None,
             reclaimed_held_dm_peers: [None; 2],
+            reclaimed_held_dm_drops: 0,
             sos_protected_peers: [None; SOS_PROTECTED_PEER_CAP],
             open_src_id: None,
             open_epoch: 1,
@@ -2416,9 +2419,16 @@ impl<
         } else if self.reclaimed_held_dm_peers[1].is_none() {
             self.reclaimed_held_dm_peers[1] = Some((peer, session_evict));
         } else {
+            self.reclaimed_held_dm_drops = self.reclaimed_held_dm_drops.saturating_add(1);
             self.reclaimed_held_dm_peers[0] = self.reclaimed_held_dm_peers[1];
             self.reclaimed_held_dm_peers[1] = Some((peer, session_evict));
         }
+    }
+
+    /// Number of older held-DM eviction notices overwritten before the caller drained the 2-slot FIFO.
+    #[must_use]
+    pub const fn reclaimed_held_dm_drops(&self) -> u32 {
+        self.reclaimed_held_dm_drops
     }
 
     /// Pop the next evicted/reclaimed heartbeat-held `Private` DM peer along with its reason
@@ -2665,7 +2675,7 @@ impl<
         }) {
             return true;
         }
-        let unpinned_cap = MAX_SESSIONS.saturating_sub(2).max(1);
+        let unpinned_cap = MAX_SESSIONS.saturating_sub(PINNED_SESSION_RESERVE).max(1);
         let unpinned_used = self
             .sessions
             .iter()
@@ -2776,7 +2786,7 @@ impl<
             }
         }
         let is_pinned = self.keystore.get(&peer_id).is_some_and(|r| r.pinned);
-        let unpinned_cap = MAX_SESSIONS.saturating_sub(2).max(1);
+        let unpinned_cap = MAX_SESSIONS.saturating_sub(PINNED_SESSION_RESERVE).max(1);
         let unpinned_used = self
             .sessions
             .iter()
@@ -2921,7 +2931,13 @@ impl<
             .or_else(|| tier2_oldest.map(|(i, _)| i))
             .or_else(|| tier3_expired_oldest.map(|(i, _)| i))
             .or_else(|| tier3_recent_victim.map(|(i, _)| i))
-            .or_else(|| tier4_held_dm_oldest.map(|(i, _)| i));
+            .or_else(|| {
+                if allow_recent_tier3_evict {
+                    tier4_held_dm_oldest.map(|(i, _)| i)
+                } else {
+                    None
+                }
+            });
         if let Some(vi) = victim_idx {
             let mut evicted_peer: Option<([u8; 8], DmSessionKind)> = None;
             if let Some(slot) = self.sessions.get_mut(vi) {
@@ -7149,16 +7165,36 @@ mod tests {
         }
         alice.set_sos_protected_peers([Some(sos_nids[0]), Some(sos_nids[1])]);
 
-        // 7th unpinned stranger arrives -> MUST NOT TableFull; evicts oldest held-DM peer (held_nids[0]).
+        // Unsolicited stranger arrives when 4 held + 2 sos_protected fill all 6 unpinned slots:
+        // MUST get TableFull (KC-01: strangers may never evict held-DM sessions).
+        let stranger = NodeIdentity::from_seeds([0x80; 32], [0x89; 32]).unwrap();
+        let stranger_nid = *stranger.node_id();
+        let _ = alice.keystore_mut().restore_observed(
+            stranger_nid,
+            *stranger.ed_pub(),
+            *stranger.x_pub(),
+            1,
+            1,
+        );
+        let (_, stranger_resp) = mk_sess(&stranger, &alice_id, 0x8F);
+        assert_eq!(
+            alice.install_responder_dm_session(stranger_nid, 1, stranger_resp, 85_000),
+            Err(NodeError::TableFull),
+            "Round 3 gate: unsolicited stranger MUST get TableFull when 4 held + 2 sos_protected fill table"
+        );
+        assert_eq!(alice.held_dm_count_for(&held_nids[0]), 1);
+        assert_eq!(alice.take_last_reclaimed_held_dm_peer(), None);
+
+        // Owner-initiated newcomer arrives -> MUST NOT TableFull; evicts oldest held-DM peer (held_nids[0]).
         let s1 = NodeIdentity::from_seeds([0x81; 32], [0x82; 32]).unwrap();
         let s1_nid = *s1.node_id();
         let _ = alice
             .keystore_mut()
             .restore_observed(s1_nid, *s1.ed_pub(), *s1.x_pub(), 1, 1);
-        let (_, s1_resp) = mk_sess(&s1, &alice_id, 0x91);
-        let _ = alice
-            .install_responder_dm_session(s1_nid, 1, s1_resp, 90_000)
-            .expect("Round 3 #1: 4 held + 2 sos_protected MUST NOT TableFull a new unpinned peer");
+        let (s1_init, _) = mk_sess(&alice_id, &s1, 0x91);
+        alice.install_dm_session_at(s1_nid, s1_init, 90_000).expect(
+            "Round 3 #1: owner-initiated newcomer must evict oldest held-DM peer via Tier 4",
+        );
 
         assert!(alice.has_dm_session(&s1_nid));
         assert!(!alice.has_dm_session(&held_nids[0]));
@@ -7174,37 +7210,48 @@ mod tests {
         );
         assert_eq!(alice.take_last_reclaimed_held_dm_peer(), None);
 
-        // Verify 2-slot notice queue holds two back-to-back evictions without dropping either.
-        // Upgrade s1 to recent Tier 3 (`t = 95_000`, within 10 min) so unsolicited strangers
-        // cannot evict it; s3 then evicts held_nids[1], upgrade s3 to recent Tier 3, and s4
-        // evicts held_nids[2] back-to-back without draining in between!
-        let (s1_own, _) = mk_sess(&alice_id, &s1, 0x95);
-        alice.install_dm_session_at(s1_nid, s1_own, 95_000).unwrap();
+        // Verify 2-slot notice queue holds two back-to-back owner-initiated Tier-4 evictions
+        // without dropping either (s1 is recent Tier 3; s3 and s4 are owner-initiated).
+        // Put a fresh held DM on s1? No — s1 is recent Tier 3, so owner-initiated s3 would pick
+        // tier3_recent_idle (s1) unless s1 has a pending DM; instead test FIFO directly with 2
+        // pinned-exempt/held peers by holding a DM on s1 (now 4 held + 2 sos_protected again!).
+        alice
+            .send_dm_held_for_heartbeat(s1_nid, b"\xa1\x01\x62hi", 3, 95_000, &mut out)
+            .unwrap();
         let s3 = NodeIdentity::from_seeds([0x85; 32], [0x86; 32]).unwrap();
         let s3_nid = *s3.node_id();
         let _ = alice
             .keystore_mut()
             .restore_observed(s3_nid, *s3.ed_pub(), *s3.x_pub(), 1, 1);
-        let (_, s3_resp) = mk_sess(&s3, &alice_id, 0xA5);
-        let _ = alice
-            .install_responder_dm_session(s3_nid, 1, s3_resp, 105_000)
-            .unwrap();
-        let (s3_own, _) = mk_sess(&alice_id, &s3, 0xA9);
+        let (s3_init, _) = mk_sess(&alice_id, &s3, 0xA5);
         alice
-            .install_dm_session_at(s3_nid, s3_own, 106_000)
+            .install_dm_session_at(s3_nid, s3_init, 105_000)
+            .unwrap();
+        alice
+            .send_dm_held_for_heartbeat(s3_nid, b"\xa1\x01\x62hi", 3, 106_000, &mut out)
             .unwrap();
         let s4 = NodeIdentity::from_seeds([0x87; 32], [0x88; 32]).unwrap();
         let s4_nid = *s4.node_id();
         let _ = alice
             .keystore_mut()
             .restore_observed(s4_nid, *s4.ed_pub(), *s4.x_pub(), 1, 1);
-        let (_, s4_resp) = mk_sess(&s4, &alice_id, 0xB1);
-        let _ = alice
-            .install_responder_dm_session(s4_nid, 1, s4_resp, 110_000)
+        let (s4_init, _) = mk_sess(&alice_id, &s4, 0xB1);
+        alice
+            .install_dm_session_at(s4_nid, s4_init, 110_000)
             .unwrap();
 
         assert_eq!(alice.take_last_reclaimed_held_dm_peer(), Some(held_nids[1]));
         assert_eq!(alice.take_last_reclaimed_held_dm_peer(), Some(held_nids[2]));
+        assert_eq!(alice.take_last_reclaimed_held_dm_peer(), None);
+        assert_eq!(alice.reclaimed_held_dm_drops(), 0);
+
+        // Verify a 3rd push before draining increments `reclaimed_held_dm_drops` cleanly.
+        alice.push_reclaimed_held_dm_peer([1; 8], true);
+        alice.push_reclaimed_held_dm_peer([2; 8], true);
+        alice.push_reclaimed_held_dm_peer([3; 8], true);
+        assert_eq!(alice.reclaimed_held_dm_drops(), 1);
+        assert_eq!(alice.take_last_reclaimed_held_dm_peer(), Some([2; 8]));
+        assert_eq!(alice.take_last_reclaimed_held_dm_peer(), Some([3; 8]));
         assert_eq!(alice.take_last_reclaimed_held_dm_peer(), None);
     }
 }

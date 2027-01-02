@@ -24882,6 +24882,7 @@ fn review_round3_full_table_evict_notice_and_kc04_preserves_held_dm() {
         .set_sos_protected_peers([Some(sos_nids[0]), Some(sos_nids[1])]);
 
     sh.out.borrow_mut().clear();
+    // Unsolicited stranger must be refused (TableFull) when 4 held + 2 sos_protected fill table.
     let (stranger_id, _, stranger_resp) = mk_peer_sess(app.node.identity(), 0x60);
     let stranger_nid = *stranger_id.node_id();
     let _ = app.node.keystore_mut().restore_observed(
@@ -24891,17 +24892,35 @@ fn review_round3_full_table_evict_notice_and_kc04_preserves_held_dm() {
         1,
         1,
     );
-    let _ = app
-        .node
-        .install_responder_dm_session(stranger_nid, 1, stranger_resp, 200_000)
-        .expect("Round 3 #1: stranger must get a slot when 4 held + 2 sos_protected fill table");
+    assert_eq!(
+        app.node
+            .install_responder_dm_session(stranger_nid, 1, stranger_resp, 199_000),
+        Err(kestrel_node::NodeError::TableFull),
+        "Round 3 gate: unsolicited stranger MUST get TableFull when 4 held + 2 sos_protected fill table"
+    );
+
+    // Owner-initiated newcomer gets a slot via Tier-4 eviction and BenchApp::poll() tells the user.
+    let (owner_new_id, owner_new_init, _) = mk_peer_sess(app.node.identity(), 0x61);
+    let owner_new_nid = *owner_new_id.node_id();
+    let _ = app.node.keystore_mut().restore_observed(
+        owner_new_nid,
+        *owner_new_id.ed_pub(),
+        *owner_new_id.x_pub(),
+        1,
+        1,
+    );
+    app.node
+        .install_dm_session_at(owner_new_nid, owner_new_init, 200_000)
+        .expect("Round 3 #1: owner-initiated newcomer must get a slot via Tier-4 eviction");
 
     sh.now.set(201_000);
     app.poll();
     let log = sh.out.borrow().clone();
-    let evict_count = log.matches("[KESTREL DM_EVICT]").count();
+    let evict_count = log
+        .matches("[KESTREL DM_EVICT] reason=session_evict")
+        .count();
     assert_eq!(
         evict_count, 1,
-        "Round 3 #1: BenchApp::poll() must emit exactly 1 [KESTREL DM_EVICT] notice, got log:\n{log}"
+        "Round 3 #1: BenchApp::poll() must emit exactly 1 [KESTREL DM_EVICT] reason=session_evict notice, got log:\n{log}"
     );
 }
