@@ -3966,6 +3966,28 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
         purged
     }
 
+    /// Remove stale **already-encrypted** reliable DMs for `peer_id` matching `kind` (`KC-46`)
+    /// while preserving unencrypted `held_plaintext` heartbeat slots so a same-peer re-handshake or
+    /// pending-session promotion encrypts the held plaintext under the fresh session keys on release.
+    pub fn purge_peer_encrypted_session_kind(
+        &mut self,
+        peer_id: &[u8; 8],
+        kind: DmSessionKind,
+    ) -> usize {
+        let mut purged = 0usize;
+        for slot in &mut self.slots {
+            if slot.used
+                && !slot.held_plaintext
+                && &slot.peer_id == peer_id
+                && slot.session_kind == kind
+            {
+                *slot = PendingReliableDm::empty();
+                purged += 1;
+            }
+        }
+        purged
+    }
+
     /// Purge all pending reliable DMs addressed to `peer_id` (called on session teardown or
     /// replacement so stale DMs from an old session never tear down a fresh one, `KC-46`).
     pub fn purge_peer(&mut self, peer_id: &[u8; 8]) -> usize {
@@ -4242,6 +4264,18 @@ impl<const CAP: usize> ReliableDmQueue<CAP> {
                     && &s.peer_id == peer_id
             })
             .count()
+    }
+
+    /// Returns `true` iff `peer_id` has any heartbeat-held or released-awaiting-encryption
+    /// deferred plaintext `Private` DM slot (`Medium #5`).
+    #[must_use]
+    pub fn has_held_or_deferred_for(&self, peer_id: &[u8; 8]) -> bool {
+        self.slots.iter().any(|s| {
+            s.used
+                && (s.hold_for_heartbeat || s.held_plaintext)
+                && s.session_kind == DmSessionKind::Private
+                && &s.peer_id == peer_id
+        })
     }
 
     /// Total number of currently heartbeat-held or deferred plaintext private DMs across all peers

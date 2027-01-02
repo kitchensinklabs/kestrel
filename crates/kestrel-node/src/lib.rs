@@ -899,8 +899,11 @@ impl<
                 st.active.expire_skipped_keys(now_ms, SKIPPED_KEY_TTL_MS);
                 let pinned = self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned);
                 let sos_protected = self.sos_protected_peers.contains(&Some(st.peer_id));
+                let has_held_dm = st.session_kind == DmSessionKind::Private
+                    && self.reliable_dm.has_held_or_deferred_for(&st.peer_id);
                 if !pinned
                     && !sos_protected
+                    && !has_held_dm
                     && st.last_activity_ms > 0
                     && now_ms.saturating_sub(st.last_activity_ms) >= IDLE_UNPINNED_SESSION_TTL_MS
                 {
@@ -2732,9 +2735,11 @@ impl<
                     st.exchanged_dm = false;
                     st.unacked_failures = 0;
                     st.decrypt_failures = 0;
-                    // KC-46: Purge stale queued DMs encrypted under the replaced session (kind-scoped).
+                    // KC-46: Purge stale already-encrypted DMs from the replaced session
+                    // (kind-scoped) while preserving unencrypted heartbeat-held plaintext so it
+                    // encrypts under the fresh session keys on release.
                     self.reliable_dm
-                        .purge_peer_session_kind(&peer_id, session_kind);
+                        .purge_peer_encrypted_session_kind(&peer_id, session_kind);
                     return Ok(());
                 }
             }
@@ -2767,7 +2772,7 @@ impl<
                         decrypt_failures: 0,
                     });
                     self.reliable_dm
-                        .purge_peer_session_kind(&peer_id, session_kind);
+                        .purge_peer_encrypted_session_kind(&peer_id, session_kind);
                     return Ok(());
                 }
             }
@@ -2801,7 +2806,9 @@ impl<
             if let Some(st) = slot {
                 let st_pinned = self.keystore.get(&st.peer_id).is_some_and(|r| r.pinned);
                 let st_sos_protected = self.sos_protected_peers.contains(&Some(st.peer_id));
-                if st_pinned || st_sos_protected {
+                let st_has_held_dm = st.session_kind == DmSessionKind::Private
+                    && self.reliable_dm.has_held_or_deferred_for(&st.peer_id);
+                if st_pinned || st_sos_protected || st_has_held_dm {
                     continue;
                 }
                 if !st.local_engaged && !st.exchanged_dm {
@@ -2902,7 +2909,7 @@ impl<
                 self.reliable_dm.purge_peer_session_kind(&ep, ep_kind);
             }
             self.reliable_dm
-                .purge_peer_session_kind(&peer_id, session_kind);
+                .purge_peer_encrypted_session_kind(&peer_id, session_kind);
             return Ok(());
         }
         self.security_counters.table_full_drops =
@@ -2982,7 +2989,7 @@ impl<
             }
             if promoted_existing {
                 self.reliable_dm
-                    .purge_peer_session_kind(&peer_id, session_kind);
+                    .purge_peer_encrypted_session_kind(&peer_id, session_kind);
                 return Ok(true);
             }
             return Ok(false);
@@ -5118,7 +5125,7 @@ impl<
                         };
                         if promoted {
                             self.reliable_dm
-                                .purge_peer_session_kind(&hdr.src_id, matched_kind);
+                                .purge_peer_encrypted_session_kind(&hdr.src_id, matched_kind);
                             self.last_promoted_peer = Some(hdr.src_id);
                         }
                         #[allow(clippy::single_match_else)]
@@ -6736,5 +6743,239 @@ mod tests {
         assert_eq!(replaced.ble_first_sec, 0);
         assert_eq!(replaced.window.raw_parts(), (0x9000, 7, 1));
         assert!(node.replay_needs_persist());
+    }
+
+    /// Combined review Medium #5 (`@claude` 1798869934855, attaches to Item 1):
+    /// A heartbeat-held Private DM for an unpinned peer can stay held up to 2 hours while the
+    /// victim's SOS is active, exceeding `IDLE_UNPINNED_SESSION_TTL_MS` (1 hour). The idle
+    /// session reaper MUST NOT reap an unpinned Private session (nor purge its held DM) while
+    /// this node holds an active heartbeat-held/deferred plaintext DM for that peer; normal
+    /// idle reaping resumes once the held DM is released and drained.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::similar_names)]
+    fn review_med5_unpinned_session_not_reaped_while_heartbeat_dm_held() {
+        let alice_id = NodeIdentity::from_seeds([0xA1; 32], [0xA2; 32]).unwrap();
+        let alice_nid = *alice_id.node_id();
+        let bob_id = NodeIdentity::from_seeds([0xB1; 32], [0xB2; 32]).unwrap();
+        let bob_nid = *bob_id.node_id();
+
+        let mut alice: KestrelNode<16, 8, 2> = KestrelNode::new(
+            NodeIdentity::from_seeds([0xA1; 32], [0xA2; 32]).unwrap(),
+            NodeRole::Client,
+            1,
+            1000,
+        )
+        .unwrap();
+        alice.set_lora_tx_enabled(true);
+        // Observe Bob (UNPINNED — pinned == false).
+        let _ =
+            alice
+                .keystore_mut()
+                .restore_observed(bob_nid, *bob_id.ed_pub(), *bob_id.x_pub(), 1, 1);
+        assert!(!alice.keystore().get(&bob_nid).unwrap().pinned);
+
+        // Establish a normal Private DM session with unpinned Bob at t = 10_000 ms.
+        let mut hi = NoiseHandshake::new(
+            &alice_id,
+            bob_nid,
+            *bob_id.ed_pub(),
+            *bob_id.x_pub(),
+            true,
+            [0x51; 32],
+            None,
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new(
+            &bob_id,
+            alice_nid,
+            *alice_id.ed_pub(),
+            *alice_id.x_pub(),
+            false,
+            [0x52; 32],
+            None,
+        )
+        .unwrap();
+        let imm = [0x11u8; 20];
+        let mut m1 = [0u8; 255];
+        let n1 = hi.write_msg1_bound(&imm, &[], &mut m1).unwrap();
+        let mut p1 = [0u8; 64];
+        let _ = hr.read_msg1_bound(&imm, &m1[..n1], &mut p1).unwrap();
+        let mut m2 = [0u8; 160];
+        let (n2, _) = hr.write_msg2_bound(&imm, &[], &mut m2).unwrap();
+        let mut pt = [0u8; 64];
+        let (_, sess) = hi.try_read_msg2_bound(&imm, &m2[..n2], &mut pt).unwrap();
+        alice.install_dm_session_at(bob_nid, sess, 10_000).unwrap();
+
+        // Queue a heartbeat-held Private DM for unpinned Bob at t = 20_000 ms.
+        let mut out = [0u8; LORA_MAX_FRAME_LEN];
+        alice
+            .send_dm_held_for_heartbeat(bob_nid, b"\xa1\x01\x62hi", 3, 20_000, &mut out)
+            .unwrap();
+        assert_eq!(alice.held_dm_count_for(&bob_nid), 1);
+
+        // Advance well past the 1-hour IDLE_UNPINNED_SESSION_TTL_MS (e.g. 90 min).
+        let t_late = 10_000 + IDLE_UNPINNED_SESSION_TTL_MS + 1_800_000;
+        alice.tick(t_late);
+
+        assert_eq!(
+            alice.held_dm_count_for(&bob_nid),
+            1,
+            "Medium #5: 1-hour idle reaper must NOT purge heartbeat-held DM for unpinned peer"
+        );
+        assert!(
+            alice.release_one_held_dm_for_heartbeat(&bob_nid, t_late + 100),
+            "held DM must still be releasable after > 1 hour hold"
+        );
+        let tx = alice.poll_reliable_dm_retry(t_late + 200, &mut out);
+        assert!(
+            tx.is_some(),
+            "Medium #5: Private session must survive > 1 hour hold so released DM encrypts cleanly"
+        );
+    }
+
+    /// Combined review Round 2 confirmed Medium (`@claude` 1798875284817, attaches to Item 1):
+    /// 1. `install_dm_session_inner` MUST NOT evict an unpinned `Private` session that holds an
+    ///    active heartbeat-held/deferred DM when unpinned sessions hit `unpinned_cap` (6 of 8)
+    ///    and the held peer is oldest idle (`tier3_expired` >= 10 min).
+    /// 2. Same-peer session replacement (peer reboot re-handshake / reinstall / pending promotion)
+    ///    MUST purge only stale already-encrypted ciphertexts — NEVER unencrypted `held_plaintext`
+    ///    slots, which encrypt cleanly under the fresh session keys when released.
+    #[test]
+    #[allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::similar_names,
+        clippy::too_many_lines
+    )]
+    fn review_med5_round2_held_dm_survives_unpinned_eviction_and_rehandshake() {
+        let mk_sess = |alice_id: &NodeIdentity, peer_id: &NodeIdentity, seed: u8| {
+            let mut hi = NoiseHandshake::new(
+                alice_id,
+                *peer_id.node_id(),
+                *peer_id.ed_pub(),
+                *peer_id.x_pub(),
+                true,
+                [seed; 32],
+                None,
+            )
+            .unwrap();
+            let mut hr = NoiseHandshake::new(
+                peer_id,
+                *alice_id.node_id(),
+                *alice_id.ed_pub(),
+                *alice_id.x_pub(),
+                false,
+                [seed.wrapping_add(1); 32],
+                None,
+            )
+            .unwrap();
+            let imm = [seed; 20];
+            let mut m1 = [0u8; 255];
+            let n1 = hi.write_msg1_bound(&imm, &[], &mut m1).unwrap();
+            let mut p1 = [0u8; 64];
+            let _ = hr.read_msg1_bound(&imm, &m1[..n1], &mut p1).unwrap();
+            let mut m2 = [0u8; 160];
+            let (n2, sess_r) = hr.write_msg2_bound(&imm, &[], &mut m2).unwrap();
+            let mut pt = [0u8; 64];
+            let (_, sess_i) = hi.try_read_msg2_bound(&imm, &m2[..n2], &mut pt).unwrap();
+            (sess_i, sess_r)
+        };
+
+        let alice_id = NodeIdentity::from_seeds([0xC1; 32], [0xC2; 32]).unwrap();
+        let mut alice: KestrelNode<16, 8, 2> = KestrelNode::new(
+            NodeIdentity::from_seeds([0xC1; 32], [0xC2; 32]).unwrap(),
+            NodeRole::Client,
+            1,
+            1_000,
+        )
+        .unwrap();
+        alice.set_lora_tx_enabled(true);
+
+        // Fill all 6 unpinned slots (`MAX_SESSIONS - 2 = 6`) with locally-engaged peers;
+        // peer 0 (Bob) is the OLDEST idle (`t = 10_000`) and holds a heartbeat plaintext DM.
+        let mut peers = [0u8; 7];
+        for (idx, p) in peers.iter_mut().enumerate() {
+            *p = 0x20 + idx as u8;
+        }
+        let bob_id = NodeIdentity::from_seeds([peers[0]; 32], [peers[0] ^ 0x55; 32]).unwrap();
+        let bob_nid = *bob_id.node_id();
+        let _ =
+            alice
+                .keystore_mut()
+                .restore_observed(bob_nid, *bob_id.ed_pub(), *bob_id.x_pub(), 1, 1);
+        let (bob_sess_1, _) = mk_sess(&alice_id, &bob_id, 0x31);
+        alice
+            .install_dm_session_at(bob_nid, bob_sess_1, 10_000)
+            .unwrap();
+
+        let mut out = [0u8; LORA_MAX_FRAME_LEN];
+        alice
+            .send_dm_held_for_heartbeat(bob_nid, b"\xa1\x01\x64hold", 3, 15_000, &mut out)
+            .unwrap();
+        assert_eq!(alice.held_dm_count_for(&bob_nid), 1);
+
+        // Peers 1..=5 are newer locally-engaged unpinned sessions (`t = 20_000..=60_000`).
+        for (idx, &seed) in peers.iter().enumerate().take(6).skip(1) {
+            let pid = NodeIdentity::from_seeds([seed; 32], [seed ^ 0x55; 32]).unwrap();
+            let nid = *pid.node_id();
+            let _ = alice
+                .keystore_mut()
+                .restore_observed(nid, *pid.ed_pub(), *pid.x_pub(), 1, 1);
+            let (sess, _) = mk_sess(&alice_id, &pid, 0x40 + (idx as u8) * 2);
+            alice
+                .install_dm_session_at(nid, sess, 10_000 + (idx as u64) * 10_000)
+                .unwrap();
+        }
+
+        // Advance past 10-min `RECENT_UNPINNED_SESSION_PROTECT_MS` so all 6 are `tier3_expired`
+        // with Bob strictly the oldest. A 7th unpinned stranger arrives via responder handshake.
+        let t_evict = 10_000 + RECENT_UNPINNED_SESSION_PROTECT_MS + 60_000;
+        let stranger_id = NodeIdentity::from_seeds([peers[6]; 32], [peers[6] ^ 0x55; 32]).unwrap();
+        let stranger_nid = *stranger_id.node_id();
+        let _ = alice.keystore_mut().restore_observed(
+            stranger_nid,
+            *stranger_id.ed_pub(),
+            *stranger_id.x_pub(),
+            1,
+            1,
+        );
+        let (_, stranger_resp_sess) = mk_sess(&stranger_id, &alice_id, 0x61);
+        let _ = alice
+            .install_responder_dm_session(stranger_nid, 1, stranger_resp_sess, t_evict)
+            .unwrap();
+
+        assert_eq!(
+            alice.held_dm_count_for(&bob_nid),
+            1,
+            "Round 2 Medium: unpinned session eviction MUST NOT evict a peer with a held DM"
+        );
+        assert!(
+            alice.has_dm_session(&bob_nid),
+            "Round 2 Medium: Bob's Private session must remain installed after stranger eviction"
+        );
+
+        // Part 2: Bob reboots and re-handshakes with a higher epoch (`epoch = 2`) while his DM is
+        // still held. The unencrypted held plaintext MUST survive same-peer session replacement
+        // and encrypt cleanly under Bob's fresh session keys when released.
+        let (mut bob_fresh_i, bob_fresh_r) = mk_sess(&bob_id, &alice_id, 0x75);
+        alice
+            .install_dm_session_at(bob_nid, bob_fresh_r, t_evict + 1_000)
+            .unwrap();
+        assert_eq!(
+            alice.held_dm_count_for(&bob_nid),
+            1,
+            "Round 2 Medium: same-peer session replacement must preserve unencrypted held plaintext"
+        );
+        assert!(alice.release_one_held_dm_for_heartbeat(&bob_nid, t_evict + 2_000));
+        let tx = alice.poll_reliable_dm_retry(t_evict + 2_100, &mut out);
+        let retry = tx.expect(
+            "held plaintext must encrypt and transmit under the fresh session after re-handshake",
+        );
+        let mut dec = [0u8; 64];
+        let (_, pt_len) = bob_fresh_i
+            .decrypt_dm(&out[..retry.frame_len], &mut dec)
+            .expect("released held DM must decrypt under Bob's fresh post-rehandshake session");
+        assert_eq!(&dec[..pt_len], b"\xa1\x01\x64hold");
     }
 }
