@@ -24504,3 +24504,129 @@ fn review_high_mid_announcing_and_listen_fault_latch_sends_distress_on_rendezvou
         "Point 5: SX126x RF frequency register must immediately return to 868.100 MHz on poll()"
     );
 }
+
+/// Combined review Medium #2 (`@claude` 1798869934855, attaches to Item 4):
+/// `poll_open_cancel_marks_save` previously checked `!self.storage_ok` unconditionally before
+/// the `sos_degraded_fault() && !sos_store_untrusted()` exception, making degraded-fault cancel
+/// mark persistence dead code because `storage_ok` is `false` in every fault mode.
+#[test]
+fn review_med2_cancel_marks_persist_in_degraded_fault_with_trusted_store() {
+    use kestrel_core::open::{OpenFrameParams, OpenIdentity, OPEN_KIND_DISTRESS_CANCEL};
+    let victim = OpenIdentity::derive_from_seeds(&[0x47; 32], &[0x47 ^ 0xA5; 32], 0).unwrap();
+    let mk = |kind: u8, seq: u32| -> Vec<u8> {
+        let params = OpenFrameParams {
+            epoch: 1,
+            seq,
+            hop_start: 7,
+            kind,
+            incident_id: [0x29; 8],
+            secs_since_activation: 5,
+            batt_pct: 80,
+            battery_critical: false,
+            triage: [0, 0],
+            ext: &[],
+            position: None,
+            gps_utc: None,
+            challenge_echo: None,
+            text: "",
+            include_dh_key: false,
+        };
+        let mut buf = [0u8; LORA_MAX_FRAME_LEN];
+        let n = victim
+            .build_frame(&params, LORA_MAX_FRAME_LEN, &mut buf)
+            .unwrap();
+        buf[..n].to_vec()
+    };
+    let d10 = mk(kestrel_core::open::OPEN_KIND_DISTRESS, 10);
+    let c20 = mk(OPEN_KIND_DISTRESS_CANCEL, 20);
+
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let (app1, _sh1) = boot_on_backing(backing.clone(), Rng([0xB1; 32], 0));
+    drop(app1);
+
+    // Boot 2: enter STORAGE FAULT via a single unreadable key (`companion_lock.bin`) while the
+    // store remains trusted and writable (`storage_ok == false`, `sos_degraded_fault() == true`).
+    let sh2 = Rc::new(Sh::default());
+    let mut app2 = BenchApp::init_persistent(
+        "T-ECHO",
+        NodeRole::Client,
+        Bus(sh2.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh2.clone()),
+        Rng([0xB2; 32], 0),
+        Clk(sh2.clone()),
+        Led,
+        NoopDisplay,
+        FailReadSt {
+            inner: fail_writes_store(backing.clone(), false).inner,
+            key: "companion_lock.bin",
+        },
+    );
+    assert_eq!(app2.fault_mode, Some("STORAGE FAULT"));
+    assert!(!app2.storage_ok);
+    assert!(app2.sos_degraded_fault() && !app2.sos_store_untrusted());
+
+    let inject_rx = |sh: &Rc<Sh>, frame: &[u8]| {
+        *sh.rx.borrow_mut() = frame.to_vec();
+        sh.irq.set(0x0002);
+        sh.dio1.set(true);
+    };
+
+    sh2.now.set(1_000);
+    inject_rx(&sh2, &d10);
+    app2.poll();
+    assert!(app2.open_inbox.has_active_alarm());
+    sh2.now.set(3_000);
+    inject_rx(&sh2, &c20);
+    app2.poll();
+    assert!(!app2.open_inbox.has_active_alarm());
+    for t in (4_000u64..=12_000).step_by(1_000) {
+        sh2.now.set(t);
+        app2.poll();
+    }
+    assert!(
+        backing.borrow().contains_key("open_cxl.bin"),
+        "Medium #2: degraded fault with trusted store MUST persist cancel marks to open_cxl.bin"
+    );
+    drop(app2);
+
+    // Boot 3: replayed old DISTRESS must stay suppressed across restart.
+    let (mut app3, sh3) = boot_on_backing(backing, Rng([0xB3; 32], 0));
+    sh3.now.set(1_000);
+    inject_rx(&sh3, &d10);
+    app3.poll();
+    assert!(
+        !app3.open_inbox.has_active_alarm(),
+        "Medium #2: cancel mark saved during degraded fault must suppress replay after reboot"
+    );
+
+    // Negative guard (`@claude` 1798874965923): an untrusted store (`FLAVOUR FAULT` or
+    // `FLASH HW FAULT`) MUST NEVER write `open_cxl.bin` even when cancel marks are dirty.
+    for untrusted_fault in ["FLAVOUR FAULT", "FLASH HW FAULT"] {
+        let untrusted_backing = Rc::new(RefCell::new(HashMap::new()));
+        untrusted_backing
+            .borrow_mut()
+            .insert("region.bin".to_string(), std::vec![1u8]);
+        let (mut app_u, sh_u) = boot_on_backing(untrusted_backing.clone(), Rng([0xB4; 32], 0));
+        app_u.storage_ok = false;
+        app_u.fault_mode = Some(untrusted_fault);
+        assert!(app_u.sos_store_untrusted());
+        sh_u.now.set(1_000);
+        inject_rx(&sh_u, &d10);
+        app_u.poll();
+        sh_u.now.set(3_000);
+        inject_rx(&sh_u, &c20);
+        app_u.poll();
+        for t in (4_000u64..=12_000).step_by(1_000) {
+            sh_u.now.set(t);
+            app_u.poll();
+        }
+        assert!(
+            !untrusted_backing.borrow().contains_key("open_cxl.bin"),
+            "{untrusted_fault} must NEVER write open_cxl.bin to an untrusted store"
+        );
+    }
+}
