@@ -2587,14 +2587,14 @@ async fn main(spawner: Spawner) {
                 let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
                 if last_gnss_fix_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
                     last_gnss_fix_at = None;
-                    app.update_gnss_health(nrf_gnss_health(false));
+                    app.update_gnss_health(nrf_gnss_health(None));
                 }
                 for &b in gbuf.get(..gn).unwrap_or(&[]) {
                     if let Some(fix) = nmea.push_byte(b) {
-                        // Deep review a5-2: feed GNSS health so the distress cascade's GNSS step
-                        // can use an L76K fix (it reads `fix_ok && fix_type >= 3`).
+                        // Deep review a5-2 / Medium #1: feed real 3D fix, satellites, MSL altitude,
+                        // and conservative HDOP accuracy estimate so DISTRESS never claims 0 m / 0 m.
                         last_gnss_fix_at = Some(Instant::now());
-                        app.update_gnss_health(nrf_gnss_health(fix.three_d));
+                        app.update_gnss_health(nrf_gnss_health(Some(&fix)));
                         if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                             last_gps_sync = Some(Instant::now());
                             app.set_gps_location_and_utc(
@@ -2841,14 +2841,14 @@ async fn main(spawner: Spawner) {
                 let gn = GPS_RX_RING.lock(|r| r.borrow_mut().pop_chunk(&mut gbuf));
                 if last_gnss_fix_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(10)) {
                     last_gnss_fix_at = None;
-                    app.update_gnss_health(nrf_gnss_health(false));
+                    app.update_gnss_health(nrf_gnss_health(None));
                 }
                 for &b in gbuf.get(..gn).unwrap_or(&[]) {
                     if let Some(fix) = nmea.push_byte(b) {
-                        // Deep review a5-2: feed GNSS health so the distress cascade's GNSS step
-                        // can use an L76K fix (it reads `fix_ok && fix_type >= 3`).
+                        // Deep review a5-2 / Medium #1: feed real 3D fix, satellites, MSL altitude,
+                        // and conservative HDOP accuracy estimate so DISTRESS never claims 0 m / 0 m.
                         last_gnss_fix_at = Some(Instant::now());
-                        app.update_gnss_health(nrf_gnss_health(fix.three_d));
+                        app.update_gnss_health(nrf_gnss_health(Some(&fix)));
                         if last_gps_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
                             last_gps_sync = Some(Instant::now());
                             app.set_gps_location_and_utc(
@@ -2940,14 +2940,29 @@ async fn main(spawner: Spawner) {
     }
 }
 
-/// Deep review a5-2: GNSS health for an NMEA-only L76K (no UBX): a valid RMC fix with a 3D-capable
-/// GGA (quality > 0, at least 4 satellites) counts as a 3D fix for the distress region cascade.
-/// Only boards with a GNSS receiver (not the dongle) have the GPS loops that call it.
+/// Deep review a5-2 / combined-review Medium #1: GNSS health for an NMEA-only L76K (no UBX).
+/// A valid RMC fix paired with a 3D-capable GGA (`quality > 0`, `>= 4` sats) populates `num_sv`,
+/// `alt_m` (MSL), and a conservative horizontal accuracy estimate (`HDOP * 5 m`, floored at `5 m`,
+/// or `u32::MAX` unknown when HDOP is absent) so T-Echo `DISTRESS` never claims `0 m` / `0 m`.
 #[cfg(not(feature = "dongle"))]
-fn nrf_gnss_health(three_d: bool) -> kestrel_bench_app::GnssHealth {
-    kestrel_bench_app::GnssHealth {
-        fix_ok: three_d,
-        fix_type: if three_d { 3 } else { 0 },
-        ..kestrel_bench_app::GnssHealth::default()
+#[inline(never)]
+fn nrf_gnss_health(fix: Option<&gps::GpsFix>) -> kestrel_bench_app::GnssHealth {
+    match fix {
+        Some(f) if f.three_d => {
+            let h_acc_mm = if f.hdop_tenths > 0 {
+                u32::from(f.hdop_tenths).saturating_mul(500).max(5_000)
+            } else {
+                u32::MAX
+            };
+            kestrel_bench_app::GnssHealth {
+                fix_ok: true,
+                fix_type: 3,
+                num_sv: f.sats,
+                h_acc_mm,
+                alt_m: f.alt_m,
+                ..kestrel_bench_app::GnssHealth::default()
+            }
+        }
+        _ => kestrel_bench_app::GnssHealth::default(),
     }
 }

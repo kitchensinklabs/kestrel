@@ -20,6 +20,12 @@ pub struct GpsFix {
     /// Deep review a5-2: the most recent `$xxGGA` reported a fix with at least 4 satellites
     /// (a 3D-capable solution). RMC alone cannot tell 2D from 3D.
     pub three_d: bool,
+    /// Satellite count from the most recent valid `$xxGGA`.
+    pub sats: u8,
+    /// HDOP in tenths from `$xxGGA` field 8 (e.g. `1.2` -> `12`, `0` if absent).
+    pub hdop_tenths: u16,
+    /// Mean-sea-level altitude in meters from `$xxGGA` field 9 (clamped to `-1000..=30000`).
+    pub alt_m: i16,
 }
 
 /// Streaming byte-at-a-time NMEA line assembler & `$xxRMC` parser.
@@ -27,9 +33,12 @@ pub struct NmeaParser {
     buf: [u8; 128],
     len: usize,
     in_sentence: bool,
-    /// Deep review a5-2: fix quality and satellite count from the last valid `$xxGGA`.
+    /// Deep review a5-2 / Medium #1: quality, sats, HDOP (tenths), and MSL altitude (m) from
+    /// the last valid `$xxGGA`.
     gga_quality: u8,
     gga_sats: u8,
+    gga_hdop_tenths: u16,
+    gga_alt_m: i16,
 }
 
 impl NmeaParser {
@@ -41,6 +50,8 @@ impl NmeaParser {
             in_sentence: false,
             gga_quality: 0,
             gga_sats: 0,
+            gga_hdop_tenths: 0,
+            gga_alt_m: 0,
         }
     }
 
@@ -59,13 +70,21 @@ impl NmeaParser {
             let n = self.len;
             self.len = 0;
             let line = self.buf.get(..n)?;
-            if let Some((quality, sats)) = parse_gga_quality(line) {
+            if let Some((quality, sats, hdop_tenths, alt_m)) = parse_gga_meta(line) {
                 self.gga_quality = quality;
                 self.gga_sats = sats;
+                self.gga_hdop_tenths = hdop_tenths;
+                self.gga_alt_m = alt_m;
                 return None;
             }
             let three_d = self.gga_quality > 0 && self.gga_sats >= 4;
-            return parse_rmc_body(line).map(|fix| GpsFix { three_d, ..fix });
+            return parse_rmc_body(line).map(|fix| GpsFix {
+                three_d,
+                sats: self.gga_sats,
+                hdop_tenths: self.gga_hdop_tenths,
+                alt_m: self.gga_alt_m,
+                ..fix
+            });
         }
         if let Some(dst) = self.buf.get_mut(self.len) {
             *dst = b;
@@ -247,11 +266,83 @@ fn parse_rmc_body(body: &[u8]) -> Option<GpsFix> {
         lon_deg,
         unix_secs,
         three_d: false,
+        sats: 0,
+        hdop_tenths: 0,
+        alt_m: 0,
     })
 }
 
-/// Deep review a5-2: parse a checksummed `$xxGGA` sentence into `(fix quality, satellites)`.
-fn parse_gga_quality(body: &[u8]) -> Option<(u8, u8)> {
+/// Parse an unsigned decimal string (e.g. `1.2` -> `12`) into tenths, `0` on empty/invalid.
+fn parse_tenths_u16(s: &[u8]) -> u16 {
+    let mut val = 0u16;
+    let mut saw = false;
+    let mut after_dot = false;
+    for &b in s {
+        if b == b'.' && !after_dot {
+            after_dot = true;
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return 0;
+        }
+        saw = true;
+        let d = u16::from(b - b'0');
+        if after_dot {
+            return val.saturating_mul(10).saturating_add(d);
+        }
+        val = val.saturating_mul(10).saturating_add(d);
+    }
+    if saw {
+        val.saturating_mul(10)
+    } else {
+        0
+    }
+}
+
+/// Parse a signed decimal altitude in meters (e.g. `545.4` -> `545`, `-12.3` -> `-12`),
+/// clamped to `[-1000, 30000]`.
+fn parse_alt_m_i16(s: &[u8]) -> i16 {
+    let mut neg = false;
+    let mut i = 0usize;
+    if let Some(&b'-') = s.first() {
+        neg = true;
+        i = 1;
+    } else if let Some(&b'+') = s.first() {
+        i = 1;
+    }
+    let mut mag = 0i32;
+    let mut saw = false;
+    while let Some(&b) = s.get(i) {
+        if b == b'.' {
+            break;
+        }
+        if !b.is_ascii_digit() {
+            return 0;
+        }
+        saw = true;
+        mag = mag.saturating_mul(10).saturating_add(i32::from(b - b'0'));
+        if mag > 30_000 {
+            mag = 30_000;
+            break;
+        }
+        i += 1;
+    }
+    if !saw {
+        return 0;
+    }
+    let v = if neg { -mag } else { mag };
+    if v < -1_000 {
+        -1_000
+    } else if v > 30_000 {
+        30_000
+    } else {
+        v as i16
+    }
+}
+
+/// Deep review a5-2 / Medium #1: parse a checksummed `$xxGGA` sentence into
+/// `(fix quality, satellites, hdop_tenths, alt_m)`.
+fn parse_gga_meta(body: &[u8]) -> Option<(u8, u8, u16, i16)> {
     let star = body.iter().position(|&b| b == b'*')?;
     let data = body.get(..star)?;
     let cks = body.get(star + 1..star + 3)?;
@@ -265,10 +356,105 @@ fn parse_gga_quality(body: &[u8]) -> Option<(u8, u8)> {
     if tag.len() != 5 || tag.get(2..5) != Some(b"GGA") {
         return None;
     }
-    // Fields after the tag: time, lat, N/S, lon, E/W, quality, satellites.
+    // Fields after the tag: time(0), lat(1), N/S(2), lon(3), E/W(4), quality(5), sats(6),
+    // hdop(7), altitude_m(8).
     let quality = fields.nth(5)?;
     let sats = fields.next()?;
+    let hdop = fields.next().unwrap_or(&[]);
+    let alt = fields.next().unwrap_or(&[]);
     let quality = u8::try_from(parse_u32_ascii(quality).unwrap_or(0)).unwrap_or(0);
     let sats = u8::try_from(parse_u32_ascii(sats).unwrap_or(0)).unwrap_or(u8::MAX);
-    Some((quality, sats))
+    let hdop_tenths = parse_tenths_u16(hdop);
+    let alt_m = parse_alt_m_i16(alt);
+    Some((quality, sats, hdop_tenths, alt_m))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+mod tests {
+    use super::*;
+
+    fn push_nmea(p: &mut NmeaParser, body: &str) -> Option<GpsFix> {
+        let mut cks = 0u8;
+        for &b in body.as_bytes() {
+            cks ^= b;
+        }
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut got = None;
+        let _ = p.push_byte(b'$');
+        for &b in body.as_bytes() {
+            if let Some(f) = p.push_byte(b) {
+                got = Some(f);
+            }
+        }
+        for b in [
+            b'*',
+            HEX[usize::from(cks >> 4)],
+            HEX[usize::from(cks & 0x0F)],
+            b'\r',
+            b'\n',
+        ] {
+            if let Some(f) = p.push_byte(b) {
+                got = Some(f);
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn gga_extracts_sats_hdop_and_altitude_for_rmc_fix() {
+        let mut p = NmeaParser::new();
+        let rmc = "GNRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230326,003.1,W";
+        assert!(push_nmea(
+            &mut p,
+            "GNGGA,123519,4807.038,N,01131.000,E,1,08,1.4,545.4,M,46.9,M,,"
+        )
+        .is_none());
+        let fix = push_nmea(&mut p, rmc).expect("valid active RMC fix");
+        assert!(fix.three_d);
+        assert_eq!(fix.sats, 8);
+        assert_eq!(fix.hdop_tenths, 14);
+        assert_eq!(fix.alt_m, 545);
+
+        // Negative altitude (Death Valley / below sea level) and missing HDOP.
+        assert!(push_nmea(
+            &mut p,
+            "GPGGA,123520,3614.000,N,11649.000,W,1,05,,-85.7,M,0.0,M,,"
+        )
+        .is_none());
+        let fix2 = push_nmea(&mut p, rmc).expect("valid active RMC fix 2");
+        assert!(fix2.three_d);
+        assert_eq!(fix2.sats, 5);
+        assert_eq!(fix2.hdop_tenths, 0);
+        assert_eq!(fix2.alt_m, -85);
+
+        // Point 7 edge cases (`@claude` 1798874965923):
+        // - Trailing-dot HDOP `9.` must parse as 90 tenths (9.0 -> 45 m), NOT 9 (0.9 -> 5 m).
+        // - Explicit `+` sign on altitude `+12.3` must parse as 12 m, NOT 0.
+        assert!(push_nmea(
+            &mut p,
+            "GNGGA,123521,4807.038,N,01131.000,E,1,07,9.,+12.3,M,0.0,M,,"
+        )
+        .is_none());
+        let fix3 = push_nmea(&mut p, rmc).expect("valid active RMC fix 3");
+        assert!(fix3.three_d);
+        assert_eq!(fix3.sats, 7);
+        assert_eq!(fix3.hdop_tenths, 90);
+        assert_eq!(fix3.alt_m, 12);
+
+        // Non-integer quality (`1.0`) / sats (`8.0`) must be rejected cleanly (0).
+        assert!(push_nmea(
+            &mut p,
+            "GNGGA,123522,4807.038,N,01131.000,E,1.0,8.0,1.2,100.0,M,0.0,M,,"
+        )
+        .is_none());
+        let fix4 = push_nmea(&mut p, rmc).expect("valid active RMC fix 4");
+        assert!(!fix4.three_d);
+        assert_eq!(fix4.sats, 0);
+    }
 }
