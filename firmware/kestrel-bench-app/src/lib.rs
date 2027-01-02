@@ -23033,6 +23033,10 @@ impl<const N: usize> Write for FixedStr<N> {
 #[cfg(test)]
 mod audit_backstops;
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../nrf52840/src/gps.rs"]
+mod nrf52840_gps_tests;
+#[cfg(test)]
 mod pr6_backstops;
 
 #[cfg(test)]
