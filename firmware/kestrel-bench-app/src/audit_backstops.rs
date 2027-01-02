@@ -24245,3 +24245,262 @@ fn dm_handshake_option_b_protects_friends_and_rescuers_from_full_length_junk() {
         assert_eq!(pinned_ble_tx, unknown_ble_tx);
     }
 }
+
+/// Combined review HIGH (`@claude` 1798869922123, attaches to Item 4):
+/// During an SOS-capable `STORAGE FAULT` (exact trigger: unstamped store with a private Mode A
+/// group already loaded from `groups.bin`, `flavour.bin` write fails -> `STORAGE FAULT`, and
+/// `region.bin` still loads `Eu868SubG1` where home 868.100 MHz != SOS rendezvous 869.525 MHz),
+/// activating a real SOS MUST transmit signed `DISTRESS` on the exact SOS rendezvous preset
+/// (869.525 MHz) and keep the radio on rendezvous — never stuck forever in `ANNOUNCING`.
+#[test]
+fn review_high_storage_fault_with_mode_a_group_off_home_sends_distress_on_rendezvous() {
+    struct FailWriteKeySt {
+        inner: St,
+        key: &'static str,
+    }
+    impl SecureStorage for FailWriteKeySt {
+        fn read(&self, key: &str, out: &mut [u8]) -> Result<usize, StorageError> {
+            self.inner.read(key, out)
+        }
+        fn write(&mut self, key: &str, value: &[u8]) -> Result<(), StorageError> {
+            if key == self.key {
+                return Err(StorageError::Io);
+            }
+            self.inner.write(key, value)
+        }
+    }
+    impl PersistentStorage for FailWriteKeySt {
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn generation(&self) -> u64 {
+            0
+        }
+        fn factory_reset(&mut self) -> Result<(), StorageError> {
+            self.inner.factory_reset()
+        }
+        fn factory_reset_flush_state(&self) -> storage::WipeFlushState {
+            self.inner.factory_reset_flush_state()
+        }
+        fn commit_dual_slot(&mut self) -> Result<(), StorageError> {
+            self.inner.commit_dual_slot()
+        }
+    }
+
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    // EU868 SubG1 (home 868.100 MHz != SOS rendezvous 869.525 MHz).
+    backing.borrow_mut().insert(
+        "region.bin".to_string(),
+        std::vec![RegionId::Eu868SubG1 as u8],
+    );
+
+    // Boot 1: persist a private Mode A group into `groups.bin`.
+    let (mut app1, _sh1) = boot_on_backing(backing.clone(), Rng([0xA1; 32], 0));
+    let mut grp = GroupChannel::<16>::new([0x77; 32], GroupMode::SignedSenderKeys, None).unwrap();
+    let own_id = app1.node_id();
+    let _ = grp.allow_member(own_id);
+    let _ = grp.set_sender_chain(own_id, [0x55; 32]);
+    let _ = app1.node.install_group(grp);
+    assert!(app1.node.save_groups(&mut app1.storage).is_ok());
+    assert!(app1.storage.commit_dual_slot().is_ok());
+    drop(app1);
+
+    // Simulate an unstamped store whose `flavour.bin` write fails on Boot 2.
+    backing.borrow_mut().remove(FLAVOUR_STORAGE_KEY);
+
+    let sh = Rc::new(Sh::default());
+    let mut app = BenchApp::init_persistent(
+        "T-ECHO",
+        NodeRole::Client,
+        Bus(sh.clone()),
+        Sx126xHardwareConfig::default(),
+        Con(sh.clone()),
+        Rng([0xA2; 32], 0),
+        Clk(sh.clone()),
+        Led,
+        NoopDisplay,
+        FailWriteKeySt {
+            inner: fail_writes_store(backing, false).inner,
+            key: FLAVOUR_STORAGE_KEY,
+        },
+    );
+    assert_eq!(app.fault_mode, Some("STORAGE FAULT"));
+    assert!(app.region_configured, "degraded read keeps EU868 region");
+    assert_eq!(app.region.id, RegionId::Eu868SubG1);
+    assert!(
+        (0..2).any(|i| app.node.group(i).is_some_and(
+            |g| g.mode() == GroupMode::SignedSenderKeys && g.group_id() == &[0x77; 32]
+        )),
+        "private Mode A group must be loaded before flavour write fails"
+    );
+
+    let _ = take_tx(&sh);
+    sh.tx_rf_params.borrow_mut().clear();
+
+    assert!(app.arm_sos_countdown(false, 1_000));
+    for t in (11_000u64..=20_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(app.open_sos.is_distress_active());
+    let open_pub = *app.open_identity.as_ref().unwrap().open_pub();
+    let txs = take_tx(&sh);
+    let rf_params = sh.tx_rf_params.borrow().clone();
+    assert_eq!(txs.len(), rf_params.len());
+
+    let rdv = app.region.sos_rendezvous();
+    let expected_rdv_reg = (((rdv.frequency_hz as u64) << 25) / 32_000_000) as u32;
+    let mut saw_distress_on_rdv = false;
+    for (frame, &(freq_reg, _pwr, preamble)) in txs.iter().zip(rf_params.iter()) {
+        assert!(
+            kestrel_core::open::parse_open_pre_verify(frame, LORA_MAX_FRAME_LEN).is_ok(),
+            "only OPEN SOS frames may transmit during STORAGE FAULT"
+        );
+        if is_signed_distress(frame, &open_pub) {
+            assert_eq!(
+                freq_reg, expected_rdv_reg,
+                "DISTRESS must transmit on exact EU868 SOS rendezvous (869.525 MHz), not home"
+            );
+            assert_eq!(preamble, rdv.preamble_syms);
+            saw_distress_on_rdv = true;
+        }
+    }
+    assert!(
+        saw_distress_on_rdv,
+        "HIGH: signed DISTRESS must transmit on rendezvous during STORAGE FAULT with Mode A group"
+    );
+    assert_eq!(
+        app.lora_cfg.frequency_hz, rdv.frequency_hz,
+        "faulted victim off-home must stay on SOS rendezvous listening for rescuers"
+    );
+}
+
+/// Combined review HIGH defense-in-depth (`@duet` 1798869982033, `@claude` 1798870007070):
+/// If an SOS-capable fault latches *mid-ANNOUNCING* (or mid-`HB_LISTEN` / mid-`R4_LISTEN`),
+/// the radio must exit the stalled private-group phase, transmit `DISTRESS` on the exact SOS
+/// rendezvous preset (NOT home), and stay tuned to rendezvous.
+#[test]
+fn review_high_mid_announcing_and_listen_fault_latch_sends_distress_on_rendezvous() {
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing.borrow_mut().insert(
+        "region.bin".to_string(),
+        std::vec![RegionId::Eu868SubG1 as u8],
+    ); // EU868 SubG1
+    let (mut app, sh) = boot_on_backing(backing, Rng([0xA3; 32], 0));
+    let mut grp = GroupChannel::<16>::new([0x88; 32], GroupMode::SignedSenderKeys, None).unwrap();
+    let own_id = app.node_id();
+    let _ = grp.allow_member(own_id);
+    let _ = grp.set_sender_chain(own_id, [0x66; 32]);
+    let _ = app.node.install_group(grp);
+
+    assert!(app.arm_sos_countdown(false, 1_000));
+    sh.now.set(11_000);
+    app.poll();
+    assert!(app.open_sos.is_distress_active());
+    assert!(
+        app.sos_group.is_announcing_off_home(),
+        "precondition: clean EU868 activation with Mode A group enters ANNOUNCING off-home"
+    );
+    assert_eq!(app.lora_cfg.frequency_hz, 868_100_000);
+
+    // Clear pre-fault TX log and latch a runtime STORAGE FAULT mid-ANNOUNCING!
+    let _ = take_tx(&sh);
+    sh.tx_rf_params.borrow_mut().clear();
+    app.storage_ok = false;
+    app.fault_mode = Some("STORAGE FAULT");
+
+    for t in (11_500u64..=16_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    let open_pub = *app.open_identity.as_ref().unwrap().open_pub();
+    let txs = take_tx(&sh);
+    let rf_params = sh.tx_rf_params.borrow().clone();
+    let rdv = app.region.sos_rendezvous();
+    let expected_rdv_reg = (((rdv.frequency_hz as u64) << 25) / 32_000_000) as u32;
+    let saw_rdv = txs
+        .iter()
+        .zip(rf_params.iter())
+        .any(|(f, &(freg, _, pre))| {
+            is_signed_distress(f, &open_pub) && freg == expected_rdv_reg && pre == rdv.preamble_syms
+        });
+    assert!(
+        saw_rdv,
+        "mid-ANNOUNCING fault latch must exit ANNOUNCING and transmit DISTRESS on exact rendezvous"
+    );
+    assert_eq!(
+        app.lora_cfg.frequency_hz, rdv.frequency_hz,
+        "radio must remain on SOS rendezvous after mid-ANNOUNCING fault latch"
+    );
+
+    // Now simulate a fault latching mid-HB_LISTEN (after temporarily returning to home).
+    // Point 5 (`@claude` 1798874965923): a SINGLE poll() must immediately retune the radio back
+    // to SOS rendezvous rather than staying on home until the next DISTRESS TX.
+    app.sos_group.phase = SOS_GROUP_PHASE_HB_LISTEN;
+    let _ = app.restore_home_lora_cfg(20_000);
+    assert_eq!(app.lora_cfg.frequency_hz, 868_100_000);
+    let _ = take_tx(&sh);
+    sh.tx_rf_params.borrow_mut().clear();
+    sh.now.set(20_500);
+    app.poll();
+    assert_eq!(
+        app.sos_group.phase, SOS_GROUP_PHASE_ON_RENDEZVOUS,
+        "mid-HB_LISTEN fault latch must transition straight to ON_RENDEZVOUS"
+    );
+    assert_eq!(
+        app.lora_cfg.frequency_hz, rdv.frequency_hz,
+        "Point 5: mid-HB_LISTEN fault latch must immediately retune radio to SOS rendezvous on poll()"
+    );
+    assert_eq!(
+        sh.cur_rf_freq.get(),
+        expected_rdv_reg,
+        "Point 5: SX126x RF frequency register must immediately move to 869.525 MHz on poll()"
+    );
+    for t in (40_000u64..=46_000).step_by(500) {
+        sh.now.set(t);
+        app.poll();
+    }
+    let txs2 = take_tx(&sh);
+    let rf_params2 = sh.tx_rf_params.borrow().clone();
+    let saw_rdv2 = txs2
+        .iter()
+        .zip(rf_params2.iter())
+        .any(|(f, &(freg, _, pre))| {
+            is_signed_distress(f, &open_pub) && freg == expected_rdv_reg && pre == rdv.preamble_syms
+        });
+    assert!(
+        saw_rdv2,
+        "mid-HB_LISTEN fault latch must retune to exact SOS rendezvous before DISTRESS TX"
+    );
+    assert_eq!(app.lora_cfg.frequency_hz, rdv.frequency_hz);
+
+    // Point 5 + R4 gap (`@claude` 1798874965923): a fault latching during R4 targeted listen
+    // (with NO active own SOS) must clear R4 listen AND immediately restore the radio to home
+    // (868.100 MHz), never leaving it stranded on rendezvous (869.525 MHz).
+    let backing_r4 = Rc::new(RefCell::new(HashMap::new()));
+    backing_r4.borrow_mut().insert(
+        "region.bin".to_string(),
+        std::vec![RegionId::Eu868SubG1 as u8],
+    );
+    let (mut app_r4, sh_r4) = boot_on_backing(backing_r4, Rng([0xA4; 32], 0));
+    let expected_home_reg = (((868_100_000u64 << 25) + 16_000_000) / 32_000_000) as u32;
+    assert!(app_r4.ensure_sos_rendezvous_configured(rdv));
+    app_r4.sos_group.r4_entry_idx = 0;
+    app_r4.sos_group.deadline_ms = 50_000;
+    assert_eq!(app_r4.lora_cfg.frequency_hz, rdv.frequency_hz);
+    app_r4.storage_ok = false;
+    app_r4.fault_mode = Some("STORAGE FAULT");
+    sh_r4.now.set(12_000);
+    app_r4.poll();
+    assert!(!app_r4.sos_group.is_r4_listen_active());
+    assert_eq!(app_r4.sos_group.phase, SOS_GROUP_PHASE_IDLE);
+    assert_eq!(
+        app_r4.lora_cfg.frequency_hz, 868_100_000,
+        "Point 5: mid-R4_LISTEN fault latch must immediately restore home preset (868.100 MHz)"
+    );
+    assert_eq!(
+        sh_r4.cur_rf_freq.get(),
+        expected_home_reg,
+        "Point 5: SX126x RF frequency register must immediately return to 868.100 MHz on poll()"
+    );
+}
