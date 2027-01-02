@@ -2917,8 +2917,9 @@ impl<
         };
         // Recovery handshakes (`allow_owner_evict == false`) — even to a pinned group member —
         // may ONLY recycle idle group-only slots (`tier3_recent_grp_idle`) and MUST NEVER evict
-        // an active owner chat (`KC-01`, `KC-98`).
-        let tier3_recent_victim = if (is_pinned && allow_owner_evict) || is_owner_initiated {
+        // an active owner chat or heartbeat-held DM (`KC-01`, `KC-98`).
+        let allow_active_chat_evict = (is_pinned && allow_owner_evict) || is_owner_initiated;
+        let tier3_recent_victim = if allow_active_chat_evict {
             tier3_recent_grp_idle
                 .or(tier3_recent_idle)
                 .or(tier3_recent_any)
@@ -2932,7 +2933,7 @@ impl<
             .or_else(|| tier3_expired_oldest.map(|(i, _)| i))
             .or_else(|| tier3_recent_victim.map(|(i, _)| i))
             .or_else(|| {
-                if allow_recent_tier3_evict {
+                if allow_active_chat_evict {
                     tier4_held_dm_oldest.map(|(i, _)| i)
                 } else {
                     None
@@ -7185,6 +7186,67 @@ mod tests {
         assert_eq!(alice.held_dm_count_for(&held_nids[0]), 1);
         assert_eq!(alice.take_last_reclaimed_held_dm_peer(), None);
 
+        // Owner-added group newcomer (KC-97) and automatic recovery handshakes (KC-98,
+        // `allow_owner_evict == false`) may only take idle group slots on main — NEVER evict
+        // an active held-DM session when 4 held + 2 sos_protected fill the unpinned slots.
+        let mut grp =
+            GroupChannel::<16>::new([0x77u8; 32], GroupMode::SignedSenderKeys, None).unwrap();
+        grp.allow_member(*alice_id.node_id()).unwrap();
+        alice.install_group(grp).unwrap();
+
+        let grp_peer = NodeIdentity::from_seeds([0x90; 32], [0x99; 32]).unwrap();
+        let grp_nid = *grp_peer.node_id();
+        let _ = alice.keystore_mut().restore_observed(
+            grp_nid,
+            *grp_peer.ed_pub(),
+            *grp_peer.x_pub(),
+            1,
+            1,
+        );
+        alice.allow_group_member(0, grp_nid).unwrap();
+        let (_, grp_resp) = mk_sess(&grp_peer, &alice_id, 0x9A);
+        assert_eq!(
+            alice.install_responder_dm_session(grp_nid, 1, grp_resp, 86_000),
+            Err(NodeError::TableFull),
+            "Round 4 gate: owner-group newcomer MUST get TableFull when 4 held + 2 sos_protected fill table"
+        );
+        let (grp_rec, _) = mk_sess(&alice_id, &grp_peer, 0x9B);
+        assert_eq!(
+            alice.install_recovery_dm_session_at(grp_nid, grp_rec, 86_500),
+            Err(NodeError::TableFull),
+            "Round 4 gate: unpinned recovery handshake MUST get TableFull without dropping held DMs"
+        );
+
+        // Also fill both pinned-reserve slots so a pinned recovery handshake (`is_pinned == true`,
+        // `allow_owner_evict == false`) enters eviction and MUST be refused with TableFull.
+        for idx in 0..PINNED_SESSION_RESERVE {
+            let s = 0xA0 + idx as u8;
+            let p = NodeIdentity::from_seeds([s; 32], [s ^ 0x5A; 32]).unwrap();
+            let pnid = *p.node_id();
+            alice
+                .keystore_mut()
+                .pin_peer(pnid, *p.ed_pub(), *p.x_pub())
+                .unwrap();
+            let (psess, _) = mk_sess(&alice_id, &p, 0xA8 + (idx as u8) * 2);
+            alice
+                .install_dm_session_at(pnid, psess, 87_000 + (idx as u64) * 100)
+                .unwrap();
+        }
+        let pin_rec_peer = NodeIdentity::from_seeds([0xAE; 32], [0xAF; 32]).unwrap();
+        let pin_rec_nid = *pin_rec_peer.node_id();
+        alice
+            .keystore_mut()
+            .pin_peer(pin_rec_nid, *pin_rec_peer.ed_pub(), *pin_rec_peer.x_pub())
+            .unwrap();
+        let (pin_rec_sess, _) = mk_sess(&alice_id, &pin_rec_peer, 0xB8);
+        assert_eq!(
+            alice.install_recovery_dm_session_at(pin_rec_nid, pin_rec_sess, 88_000),
+            Err(NodeError::TableFull),
+            "Round 4 gate: pinned recovery handshake MUST get TableFull without dropping held DMs"
+        );
+        assert_eq!(alice.held_dm_count_for(&held_nids[0]), 1);
+        assert_eq!(alice.take_last_reclaimed_held_dm_peer(), None);
+
         // Owner-initiated newcomer arrives -> MUST NOT TableFull; evicts oldest held-DM peer (held_nids[0]).
         let s1 = NodeIdentity::from_seeds([0x81; 32], [0x82; 32]).unwrap();
         let s1_nid = *s1.node_id();
@@ -7210,11 +7272,8 @@ mod tests {
         );
         assert_eq!(alice.take_last_reclaimed_held_dm_peer(), None);
 
-        // Verify 2-slot notice queue holds two back-to-back owner-initiated Tier-4 evictions
-        // without dropping either (s1 is recent Tier 3; s3 and s4 are owner-initiated).
-        // Put a fresh held DM on s1? No — s1 is recent Tier 3, so owner-initiated s3 would pick
-        // tier3_recent_idle (s1) unless s1 has a pending DM; instead test FIFO directly with 2
-        // pinned-exempt/held peers by holding a DM on s1 (now 4 held + 2 sos_protected again!).
+        // Hold a DM on s1 (restoring 4 held + 2 sos_protected) so two back-to-back owner-initiated
+        // installs hit Tier 4 and verify the 2-slot FIFO keeps both notices in order.
         alice
             .send_dm_held_for_heartbeat(s1_nid, b"\xa1\x01\x62hi", 3, 95_000, &mut out)
             .unwrap();
