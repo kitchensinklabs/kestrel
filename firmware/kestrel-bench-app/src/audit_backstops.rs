@@ -24713,3 +24713,195 @@ fn review_med3_own_sos_during_r4_listen_restores_home_for_group_notice_and_drill
         "Medium #3: DISTRESS_TEST drill started mid-R4 listen must restore home 868.100 MHz"
     );
 }
+
+/// Combined review Round 3 Medium #1 + #2 (`@claude` 1798876861772, `@muse` 1798876983171):
+/// 1. When all 6 unpinned session slots hold 4 held-DM peers + 2 `sos_protected` peers,
+///    a stranger's session install evicts the oldest held-DM peer and `BenchApp::poll()`
+///    surfaces exactly one user-visible `[KESTREL DM_EVICT]` + `HELD DM DROPPED` notice.
+/// 2. `KC-04` delivery-failure teardown (`note_dm_delivery_failure`) purges stale encrypted DMs
+///    while preserving unencrypted heartbeat-held plaintext across the automatic re-handshake.
+#[test]
+fn review_round3_full_table_evict_notice_and_kc04_preserves_held_dm() {
+    use kestrel_core::crypto::NodeIdentity;
+    use kestrel_core::noise::NoiseHandshake;
+
+    let backing = Rc::new(RefCell::new(HashMap::new()));
+    backing
+        .borrow_mut()
+        .insert("region.bin".to_string(), std::vec![1u8]);
+    let (mut app, sh) = boot_on_backing(backing, Rng([0xE1; 32], 0));
+    let app_id = app.node_id();
+    let app_ed = *app.node.identity().ed_pub();
+    let app_x = *app.node.identity().x_pub();
+
+    let mk_peer_sess = |app_ident: &NodeIdentity, seed: u8| {
+        let pid = NodeIdentity::from_seeds([seed; 32], [seed ^ 0x5A; 32]).unwrap();
+        let mut hi = NoiseHandshake::new(
+            app_ident,
+            *pid.node_id(),
+            *pid.ed_pub(),
+            *pid.x_pub(),
+            true,
+            [seed.wrapping_add(3); 32],
+            None,
+        )
+        .unwrap();
+        let mut hr = NoiseHandshake::new(
+            &pid,
+            app_id,
+            app_ed,
+            app_x,
+            false,
+            [seed.wrapping_add(7); 32],
+            None,
+        )
+        .unwrap();
+        let imm = [seed; 20];
+        let mut m1 = [0u8; 255];
+        let n1 = hi.write_msg1_bound(&imm, &[], &mut m1).unwrap();
+        let mut p1 = [0u8; 64];
+        let _ = hr.read_msg1_bound(&imm, &m1[..n1], &mut p1).unwrap();
+        let mut m2 = [0u8; 160];
+        let (n2, sess_r) = hr.write_msg2_bound(&imm, &[], &mut m2).unwrap();
+        let mut pt = [0u8; 64];
+        let (_, sess_i) = hi.try_read_msg2_bound(&imm, &m2[..n2], &mut pt).unwrap();
+        (pid, sess_i, sess_r)
+    };
+
+    // Part 2 (KC-04): establish Bob's Private session, send 2 ordinary unacked DMs that will
+    // exhaust retries, AND queue 1 heartbeat-held plaintext DM for Bob.
+    let (bob_id, bob_sess, _) = mk_peer_sess(app.node.identity(), 0x31);
+    let bob_nid = *bob_id.node_id();
+    let _ =
+        app.node
+            .keystore_mut()
+            .restore_observed(bob_nid, *bob_id.ed_pub(), *bob_id.x_pub(), 1, 1);
+    app.node
+        .install_dm_session_at(bob_nid, bob_sess, 10_000)
+        .unwrap();
+    let mut out = [0u8; LORA_MAX_FRAME_LEN];
+    app.node
+        .send_dm_held_for_heartbeat(bob_nid, b"\xa1\x01\x64keep", 3, 12_000, &mut out)
+        .unwrap();
+    // Send two ordinary reliable DMs so their exhaustion triggers KC-04 teardown in poll().
+    for i in 0..2u64 {
+        let _ = app.node.send_dm_directed(
+            bob_nid,
+            b"\xa1\x01\x63old",
+            3,
+            true,
+            false,
+            None,
+            13_000 + i * 1_000,
+            false,
+            &mut out,
+        );
+    }
+    for t in (15_000u64..=120_000).step_by(2_000) {
+        sh.now.set(t);
+        app.poll();
+    }
+    assert!(
+        !app.node.has_dm_session(&bob_nid),
+        "precondition: KC-04 delivery failure must have torn down Bob's stale Private session"
+    );
+    assert_eq!(
+        app.node.held_dm_count_for(&bob_nid),
+        1,
+        "Round 3 #2: KC-04 teardown MUST preserve unencrypted heartbeat-held plaintext across re-handshake"
+    );
+
+    // Part 1 (BenchApp notice on Tier-4 eviction): reinstall Bob + 3 other held peers + 2
+    // sos_protected peers = 6 unpinned slots, then admit a 7th stranger and poll().
+    let (_, bob_sess2, _) = mk_peer_sess(app.node.identity(), 0x32);
+    // Re-attach Bob with seed 0x31's exact NodeId by reusing bob_id.
+    let mut hi_b = NoiseHandshake::new(
+        app.node.identity(),
+        bob_nid,
+        *bob_id.ed_pub(),
+        *bob_id.x_pub(),
+        true,
+        [0x41; 32],
+        None,
+    )
+    .unwrap();
+    let mut hr_b =
+        NoiseHandshake::new(&bob_id, app_id, app_ed, app_x, false, [0x42; 32], None).unwrap();
+    let imm_b = [0x41u8; 20];
+    let mut m1_b = [0u8; 255];
+    let n1_b = hi_b.write_msg1_bound(&imm_b, &[], &mut m1_b).unwrap();
+    let mut p1_b = [0u8; 64];
+    let _ = hr_b
+        .read_msg1_bound(&imm_b, &m1_b[..n1_b], &mut p1_b)
+        .unwrap();
+    let mut m2_b = [0u8; 160];
+    let (n2_b, _) = hr_b.write_msg2_bound(&imm_b, &[], &mut m2_b).unwrap();
+    let mut pt_b = [0u8; 64];
+    let (_, bob_re) = hi_b
+        .try_read_msg2_bound(&imm_b, &m2_b[..n2_b], &mut pt_b)
+        .unwrap();
+    let _ = bob_sess2;
+    app.node
+        .install_dm_session_at(bob_nid, bob_re, 130_000)
+        .unwrap();
+
+    for idx in 0..3u8 {
+        let (pid, sess, _) = mk_peer_sess(app.node.identity(), 0x40 + idx);
+        let nid = *pid.node_id();
+        let _ = app
+            .node
+            .keystore_mut()
+            .restore_observed(nid, *pid.ed_pub(), *pid.x_pub(), 1, 1);
+        app.node
+            .install_dm_session_at(nid, sess, 140_000 + u64::from(idx) * 10_000)
+            .unwrap();
+        app.node
+            .send_dm_held_for_heartbeat(
+                nid,
+                b"\xa1\x01\x62hi",
+                3,
+                141_000 + u64::from(idx) * 10_000,
+                &mut out,
+            )
+            .unwrap();
+    }
+    let mut sos_nids = [[0u8; 8]; 2];
+    for (idx, dst) in sos_nids.iter_mut().enumerate() {
+        let (pid, sess, _) = mk_peer_sess(app.node.identity(), 0x50 + idx as u8);
+        let nid = *pid.node_id();
+        *dst = nid;
+        let _ = app
+            .node
+            .keystore_mut()
+            .restore_observed(nid, *pid.ed_pub(), *pid.x_pub(), 1, 1);
+        app.node
+            .install_dm_session_at(nid, sess, 180_000 + (idx as u64) * 10_000)
+            .unwrap();
+    }
+    app.node
+        .set_sos_protected_peers([Some(sos_nids[0]), Some(sos_nids[1])]);
+
+    sh.out.borrow_mut().clear();
+    let (stranger_id, _, stranger_resp) = mk_peer_sess(app.node.identity(), 0x60);
+    let stranger_nid = *stranger_id.node_id();
+    let _ = app.node.keystore_mut().restore_observed(
+        stranger_nid,
+        *stranger_id.ed_pub(),
+        *stranger_id.x_pub(),
+        1,
+        1,
+    );
+    let _ = app
+        .node
+        .install_responder_dm_session(stranger_nid, 1, stranger_resp, 200_000)
+        .expect("Round 3 #1: stranger must get a slot when 4 held + 2 sos_protected fill table");
+
+    sh.now.set(201_000);
+    app.poll();
+    let log = sh.out.borrow().clone();
+    let evict_count = log.matches("[KESTREL DM_EVICT]").count();
+    assert_eq!(
+        evict_count, 1,
+        "Round 3 #1: BenchApp::poll() must emit exactly 1 [KESTREL DM_EVICT] notice, got log:\n{log}"
+    );
+}

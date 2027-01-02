@@ -423,6 +423,16 @@ const COMPANION_CLIENT_STORAGE_KEY: &str = "companion_pub.bin";
 const GW_PEERS_STORAGE_KEY: &str = "gw_peers.bin";
 const BENCH_NODE_PEER_CAP: usize = 16;
 const BENCH_NODE_SESSION_CAP: usize = 8;
+const _: () = assert!(
+    BENCH_NODE_SESSION_CAP.saturating_sub(kestrel_node::PINNED_SESSION_RESERVE)
+        > kestrel_node::SOS_PROTECTED_PEER_CAP,
+    "BENCH_NODE_SESSION_CAP must leave >= 1 evictable unpinned slot beyond SOS_PROTECTED_PEER_CAP"
+);
+const _: () = assert!(
+    BENCH_NODE_SESSION_CAP.saturating_sub(kestrel_node::PINNED_SESSION_RESERVE)
+        >= kestrel_node::SOS_PROTECTED_PEER_CAP + kestrel_core::routing::MAX_HELD_DMS_TOTAL,
+    "BENCH_NODE_SESSION_CAP unpinned cap must fit SOS_PROTECTED_PEER_CAP + MAX_HELD_DMS_TOTAL"
+);
 const BENCH_NODE_GROUP_CAP: usize = 2;
 const BENCH_NODE_OBSERVED_CAP: usize = kestrel_node::DEFAULT_MAX_OBSERVED_KEYS;
 const BENCH_NODE_OPAQUE_CAP: usize = kestrel_node::DEFAULT_MAX_OPAQUE_SOURCES;
@@ -8064,7 +8074,7 @@ impl<
                     continue;
                 }
                 if self.node.note_dm_delivery_failure(&peer_id) {
-                    self.node.remove_dm_session(&peer_id);
+                    self.node.remove_dm_session_keep_held(&peer_id);
                     if via_ble || self.ble_only {
                         if self.piconet.verified_count() > 0 {
                             let _ =
@@ -8172,6 +8182,7 @@ impl<
             }
             self.refresh_fault_status_line();
         }
+        self.drain_held_dm_eviction_notices();
 
         // 2b. Per-medium ordinary-traffic flash wear budget (`KC-53`, `KA-10`, `KA-22`, `KC-14`):
         // Derived from 5-year 24/7 continuous service life across two alternating KENC slots:
@@ -17437,21 +17448,31 @@ impl<
             ph[3].to_ascii_uppercase(),
         ];
         self.push_outbound_dm_chat(*b"DM> ", dst4, peer_id, dm_ep, dm_seq, msg);
-        if let Some(evicted_peer) = self.node.take_last_reclaimed_held_dm_peer() {
-            self.notify_held_dm_dropped_for_rescue(evicted_peer);
-        }
+        self.drain_held_dm_eviction_notices();
         true
     }
 
-    /// Notify the local sender when a rescue DM reclaimed an oldest heartbeat-held `Private` DM
-    /// slot from a full 8-slot `ReliableDmQueue` (`R-07 Part 1 v4b Q1`).
-    fn notify_held_dm_dropped_for_rescue(&mut self, evicted_peer: [u8; 8]) {
+    fn drain_held_dm_eviction_notices(&mut self) {
+        while let Some((evicted_peer, session_evict)) = self.node.take_next_held_dm_eviction() {
+            self.notify_held_dm_dropped(evicted_peer, session_evict);
+        }
+    }
+
+    /// Notify the local sender when a heartbeat-held `Private` DM slot was reclaimed by a rescue
+    /// DM (`R-07 Part 1 v4b Q1`) or evicted under Tier-4 full-table fallback.
+    fn notify_held_dm_dropped(&mut self, evicted_peer: [u8; 8], session_evict: bool) {
         let mut eh = [0u8; 16];
         encode_hex_8(&evicted_peer, &mut eh);
         let peer_hex = core::str::from_utf8(&eh).unwrap_or("?");
+        let (reason, msg) = if session_evict {
+            ("session_evict", "HELD DM DROPPED (TABLE FULL)")
+        } else {
+            ("rescue_priority", "HELD DM DROPPED (RESCUE)")
+        };
         let _ = writeln!(
             ConsoleWriter(&mut self.console),
-            "[KESTREL DM_EVICT] reason=rescue_priority peer={}",
+            "[KESTREL DM_EVICT] reason={} peer={}",
+            reason,
             peer_hex
         );
         let tag4 = [
@@ -17460,8 +17481,8 @@ impl<
             eh[2].to_ascii_uppercase(),
             eh[3].to_ascii_uppercase(),
         ];
-        self.push_chat(*b"SYS ", tag4, "HELD DM DROPPED (RESCUE)");
-        self.set_headline("HELD DM DROPPED (RESCUE)");
+        self.push_chat(*b"SYS ", tag4, msg);
+        self.set_headline(msg);
     }
 
     #[cfg(all(feature = "debug-plaintext-cli", not(feature = "slim-bench-cli")))]
@@ -20802,9 +20823,7 @@ impl<
             victim_open_src_id,
         );
         if queued {
-            if let Some(evicted_peer) = self.node.take_last_reclaimed_held_dm_peer() {
-                self.notify_held_dm_dropped_for_rescue(evicted_peer);
-            }
+            self.drain_held_dm_eviction_notices();
         }
         queued
     }
